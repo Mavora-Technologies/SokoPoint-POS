@@ -6,11 +6,10 @@ import Link from 'next/link';
 import { Loader2, ArrowRight, ShieldCheck, Mail, Lock, Home, Eye, EyeOff } from 'lucide-react';
 import api from '../../lib/api';
 
-// --- Extract the core login form into its own component ---
 function LoginFormContent() {
   const router = useRouter();
   const searchParams = useSearchParams();
-  
+
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [isLoading, setIsLoading] = useState(false);
@@ -36,7 +35,7 @@ function LoginFormContent() {
     try {
       const sanitizedEmail = email.toLowerCase().trim();
       const response = await api.post('/auth/login', { email: sanitizedEmail, password });
-      
+
       const responseBody = response.data;
       const token = responseBody?.data?.token || responseBody?.token;
       const user = responseBody?.data?.user || responseBody?.user;
@@ -48,8 +47,11 @@ function LoginFormContent() {
       }
 
       localStorage.setItem('token', token);
-      localStorage.setItem('user', JSON.stringify(user));
-      
+      localStorage.setItem('user', JSON.stringify(user || {}));
+      if (user?.tenantId) {
+        localStorage.setItem('tenantId', String(user.tenantId));
+      }
+
       const isSecure = window.location.protocol === 'https:' ? 'Secure;' : '';
       document.cookie = `token=${token}; path=/; max-age=604800; SameSite=Lax; ${isSecure}`;
 
@@ -66,12 +68,15 @@ function LoginFormContent() {
 
       const redirectTo = searchParams?.get('redirect_to') || defaultRedirect;
       router.push(redirectTo);
-      
     } catch (error: any) {
       console.error('Login failed:', error);
-      setErrorMessage(
-        error.response?.data?.message || 'Invalid email or password. Please try again.'
-      );
+      if (!error.response) {
+        setErrorMessage('Unable to reach the authentication server. Please try again in a moment.');
+      } else {
+        setErrorMessage(
+          error.response?.data?.message || 'Invalid email or password. Please try again.'
+        );
+      }
     } finally {
       setIsLoading(false);
     }
@@ -97,13 +102,13 @@ function LoginFormContent() {
             <div className="absolute inset-y-0 left-0 pl-3.5 flex items-center pointer-events-none">
               <Mail className="h-4 w-4 text-gray-400" />
             </div>
-            <input 
-              type="email" 
-              required 
-              value={email} 
-              onChange={(e) => setEmail(e.target.value)} 
-              className="w-full pl-10 pr-4 py-3 bg-[#8BCBF0]/10 border border-[#8BCBF0]/30 rounded-xl text-sm font-medium text-gray-900 focus:bg-white focus:ring-2 focus:ring-[#366498] focus:border-[#366498] outline-none transition-all shadow-sm" 
-              placeholder="admin@business.com" 
+            <input
+              type="email"
+              required
+              value={email}
+              onChange={(e) => setEmail(e.target.value)}
+              className="w-full pl-10 pr-4 py-3 bg-[#8BCBF0]/10 border border-[#8BCBF0]/30 rounded-xl text-sm font-medium text-gray-900 focus:bg-white focus:ring-2 focus:ring-[#366498] focus:border-[#366498] outline-none transition-all shadow-sm"
+              placeholder="admin@business.com"
             />
           </div>
         </div>
@@ -119,15 +124,15 @@ function LoginFormContent() {
             <div className="absolute inset-y-0 left-0 pl-3.5 flex items-center pointer-events-none">
               <Lock className="h-4 w-4 text-gray-400" />
             </div>
-            <input 
-              type={showPassword ? "text" : "password"} 
-              required 
-              value={password} 
-              onChange={(e) => setPassword(e.target.value)} 
-              className="w-full pl-10 pr-12 py-3 bg-[#8BCBF0]/10 border border-[#8BCBF0]/30 rounded-xl text-sm font-medium text-gray-900 focus:bg-white focus:ring-2 focus:ring-[#366498] focus:border-[#366498] outline-none transition-all shadow-sm tracking-widest" 
-              placeholder="••••••••••••" 
+            <input
+              type={showPassword ? 'text' : 'password'}
+              required
+              value={password}
+              onChange={(e) => setPassword(e.target.value)}
+              className="w-full pl-10 pr-12 py-3 bg-[#8BCBF0]/10 border border-[#8BCBF0]/30 rounded-xl text-sm font-medium text-gray-900 focus:bg-white focus:ring-2 focus:ring-[#366498] focus:border-[#366498] outline-none transition-all shadow-sm tracking-widest"
+              placeholder="••••••••••••"
             />
-            <button 
+            <button
               type="button"
               onClick={() => setShowPassword(!showPassword)}
               className="absolute right-3.5 top-[13px] text-gray-400 hover:text-gray-600 transition-colors"
@@ -137,9 +142,9 @@ function LoginFormContent() {
           </div>
         </div>
 
-        <button 
-          type="submit" 
-          disabled={isLoading} 
+        <button
+          type="submit"
+          disabled={isLoading}
           className="w-full bg-[#366498] hover:bg-[#2a4d75] text-white py-3.5 rounded-xl font-bold text-sm shadow-md shadow-[#366498]/20 transition-all disabled:opacity-70 mt-4 flex justify-center items-center gap-2 active:scale-[0.98]"
         >
           {isLoading ? (
@@ -158,15 +163,13 @@ function LoginFormContent() {
   );
 }
 
-// --- Main Page Component ---
 export default function LoginPage() {
   return (
     <div className="min-h-screen w-full flex bg-white font-sans selection:bg-[#366498] selection:text-white overflow-x-hidden relative">
-      
       {/* LEFT PANEL */}
       <div className="hidden lg:flex lg:w-1/2 relative bg-[#071321] overflow-hidden flex-col justify-between p-12 lg:p-16 pt-24">
-        <div 
-          className="absolute inset-0 bg-cover bg-center opacity-85" 
+        <div
+          className="absolute inset-0 bg-cover bg-center opacity-85"
           style={{ backgroundImage: `url('https://images.unsplash.com/photo-1542838132-92c53300491e?auto=format&fit=crop&q=80&w=1600')` }}
         ></div>
         <div className="absolute inset-0 bg-gradient-to-t from-[#071321]/95 via-[#071321]/50 to-transparent"></div>
@@ -174,9 +177,9 @@ export default function LoginPage() {
         <div className="relative z-10 flex items-center gap-3">
           <Link href="/" className="flex items-center gap-3.5 group">
             <div className="bg-white rounded-xl shadow-lg border border-white/20 p-1.5 flex items-center justify-center transition-transform group-hover:scale-105">
-              <img 
-                src="/SokoPoint POS Logo.png" 
-                alt="SokoPoint-POS Logo" 
+              <img
+                src="/SokoPoint POS Logo.png"
+                alt="SokoPoint-POS Logo"
                 className="h-10 w-auto object-contain mix-blend-multiply contrast-125"
               />
             </div>
@@ -202,7 +205,6 @@ export default function LoginPage() {
       {/* RIGHT PANEL */}
       <div className="w-full lg:w-1/2 flex items-center justify-center p-6 sm:p-12 lg:p-16 relative bg-white pt-24">
         <div className="w-full max-w-md space-y-8 relative z-10 my-auto">
-          
           <div className="flex justify-between items-start">
             <div className="flex lg:hidden h-14 w-14 bg-white rounded-xl border border-gray-100 items-center justify-center shadow-sm">
               <img src="/SokoPoint POS Logo.png" alt="SokoPoint-POS Logo" className="h-8 w-auto object-contain" />
@@ -212,12 +214,13 @@ export default function LoginPage() {
             </Link>
           </div>
 
-          {/* Wrap the form utilizing useSearchParams in Suspense */}
-          <Suspense fallback={
-            <div className="flex justify-center py-12">
-              <Loader2 className="animate-spin h-8 w-8 text-[#366498]" />
-            </div>
-          }>
+          <Suspense
+            fallback={
+              <div className="flex justify-center py-12">
+                <Loader2 className="animate-spin h-8 w-8 text-[#366498]" />
+              </div>
+            }
+          >
             <LoginFormContent />
           </Suspense>
 

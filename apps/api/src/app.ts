@@ -28,41 +28,72 @@ import pricingRoutes from './modules/pricing/pricing.routes';
 import { analyticsRoutes } from './modules/analytics/analytics.routes';
 import { settingsRoutes } from './modules/settings/settings.routes';
 import { auditRoutes } from './modules/audit/audit.routes';
-import { systemAuditMiddleware } from './middleware/auditMiddleware';
 import { notificationsRoutes } from './modules/notifications/notifications.routes';
+import { systemAuditMiddleware } from './middleware/auditMiddleware';
+
+const ALLOWED_HEADERS = [
+  'Origin',
+  'X-Requested-With',
+  'Content-Type',
+  'Accept',
+  'Authorization',
+  'x-auth-token',
+  'x-tenant-id',
+  'x-branch-id',
+  'tenantid',
+];
+
 export const createApp = () => {
   const app = express();
 
   app.set('trust proxy', 1);
 
   // ==========================================
-  // BULLETPROOF CORS CONFIGURATION
+  // 1. BULLETPROOF CORS + PREFLIGHT SHORT-CIRCUIT
   // ==========================================
+  app.use((req: Request, res: Response, next: NextFunction) => {
+    const origin = req.headers.origin;
+    if (origin) {
+      res.setHeader('Access-Control-Allow-Origin', origin);
+      res.setHeader('Vary', 'Origin');
+    } else {
+      res.setHeader('Access-Control-Allow-Origin', '*');
+    }
+    res.setHeader('Access-Control-Allow-Credentials', 'true');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', ALLOWED_HEADERS.join(', '));
+
+    if (req.method === 'OPTIONS') {
+      return res.status(204).end();
+    }
+    return next();
+  });
+
   app.use(
     cors({
-      origin: function (_origin, callback) {
-        callback(null, true);
-      },
+      origin: (_origin, callback) => callback(null, true),
       credentials: true,
       methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
-      allowedHeaders: [
-        'Origin',
-        'X-Requested-With',
-        'Content-Type',
-        'Accept',
-        'Authorization',
-        'x-tenant-id',
-        'tenantid',
-      ],
+      allowedHeaders: ALLOWED_HEADERS,
     })
   );
 
-  app.use(helmet());
+  app.use(
+    helmet({
+      crossOriginResourcePolicy: { policy: 'cross-origin' },
+    })
+  );
+
   app.use(express.json({ limit: '10mb' }));
   app.use(express.urlencoded({ extended: true, limit: '10mb' }));
 
   // ==========================================
-  // API ROUTES
+  // 2. SYSTEM-WIDE AUDIT MIDDLEWARE (BEFORE ROUTES)
+  // ==========================================
+  app.use(systemAuditMiddleware);
+
+  // ==========================================
+  // 3. API ROUTES
   // ==========================================
   app.get('/health', (_req: Request, res: Response) => {
     res.status(200).json({ success: true, status: 'healthy', service: 'sokopoint-pos-api' });
@@ -94,19 +125,18 @@ export const createApp = () => {
   app.use('/api/v1/settings', settingsRoutes);
   app.use('/api/v1/audit', auditRoutes);
   app.use('/api/v1/notifications', notificationsRoutes);
+  app.use('/api/v1/ai', aiRoutes);
 
   // Aliases
-  app.use('/api/v1/ai', aiRoutes);
   app.use('/auth', authRoutes);
   app.use('/api/auth', authRoutes);
-  app.use(systemAuditMiddleware);
 
   app.use((_req: Request, res: Response) => {
     res.status(404).json({ success: false, message: 'Route not found' });
   });
 
   // ==========================================
-  // CENTRALIZED ERROR HANDLER
+  // 4. CENTRALIZED ERROR HANDLER
   // ==========================================
   app.use((err: Error, _req: Request, res: Response, _next: NextFunction) => {
     console.error('Unhandled Server Error:', err);
