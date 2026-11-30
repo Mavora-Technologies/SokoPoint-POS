@@ -53,66 +53,70 @@ const CORE_MODULES = [
 
 export default function FeaturesPage() {
   return (
-    <div className="min-h-screen flex flex-col bg-white font-sans text-gray-900">
+    <div className="min-h-screen w-full flex flex-col bg-white font-sans text-slate-900 overflow-x-hidden">
       <Navbar />
 
       {/* Top Hero Section */}
-      <main className="w-full flex flex-col items-center justify-center text-center px-6 lg:px-16 py-20 lg:py-28 space-y-8">
-        <div className="space-y-4 max-w-4xl mx-auto">
-          <span className="text-xs font-black tracking-[0.2em] text-[#00c6b5] uppercase">
+      <main className="w-full flex flex-col items-center justify-center text-center px-4 sm:px-6 lg:px-10 xl:px-14 2xl:px-20 py-16 sm:py-24 lg:py-28 bg-gradient-to-b from-[#EFF6FF] to-white space-y-8">
+        <div className="space-y-4 max-w-5xl mx-auto">
+          <span className="text-xs font-black tracking-[0.2em] text-[#0554F4] uppercase">
             Platform Capabilities
           </span>
           <h1 className="text-4xl sm:text-5xl lg:text-6xl font-black tracking-tight leading-[1.1]">
-            <span className="text-[#071321]">Engineered for Complete</span>
+            <span className="text-[#041F56]">Engineered for Complete</span>
             <br />
-            <span className="text-[#00a3ff]">Retail &amp; Wholesale Control</span>
+            <span className="text-transparent bg-clip-text bg-gradient-to-r from-[#0554F4] to-[#0EA5E9]">
+              Retail &amp; Wholesale Control
+            </span>
           </h1>
-          <p className="text-lg lg:text-xl text-[#2d7f8d] max-w-3xl mx-auto pt-2 font-medium leading-relaxed">
+          <p className="text-base sm:text-lg lg:text-xl text-slate-600 max-w-3xl mx-auto pt-2 font-medium leading-relaxed">
             Discover how SokoPoint unifies checkout lanes, bulk wholesale billing, warehouse procurement, M-Pesa collections, and multi-branch accounting into a single cloud platform.
           </p>
         </div>
 
-        <div className="flex flex-col sm:flex-row items-center gap-4 pt-4">
+        <div className="flex flex-col sm:flex-row items-center gap-3.5 sm:gap-4 pt-2 w-full sm:w-auto justify-center">
           <Link
             href="/register"
-            className="w-full sm:w-auto px-8 py-3.5 text-sm font-bold text-white bg-[#0052FF] hover:bg-[#0043ce] rounded-lg shadow-md transition-colors"
+            className="w-full sm:w-auto px-8 py-3.5 text-sm sm:text-base font-bold text-white bg-[#0554F4] hover:bg-[#0441c4] rounded-xl shadow-md shadow-blue-600/20 transition-all text-center"
           >
             Start Free Trial
           </Link>
           <Link
             href="/pricing"
-            className="w-full sm:w-auto px-8 py-3.5 text-sm font-bold text-[#071321] bg-white border border-gray-200 hover:border-gray-300 hover:bg-gray-50 rounded-lg shadow-sm transition-all"
+            className="w-full sm:w-auto px-8 py-3.5 text-sm sm:text-base font-bold text-[#041F56] bg-white border border-blue-200 hover:bg-blue-50/70 rounded-xl shadow-xs transition-all text-center"
           >
             View Pricing Plans
           </Link>
         </div>
       </main>
 
-      {/* Feature Grid Section */}
-      <section className="w-full bg-[#f8f9fc] px-6 lg:px-16 py-20 lg:py-28">
-        <div className="max-w-7xl mx-auto space-y-12">
-          <div className="text-center space-y-3">
-            <span className="text-xs font-black tracking-[0.2em] text-[#00c6b5] uppercase">
+      {/* Feature Grid Section — Edge-to-Edge */}
+      <section className="w-full bg-[#F4F7FB] px-4 sm:px-6 lg:px-10 xl:px-14 2xl:px-20 py-16 sm:py-24 border-t border-blue-100/80">
+        <div className="w-full space-y-12 lg:space-y-16">
+          <div className="text-center space-y-3 max-w-4xl mx-auto">
+            <span className="text-xs font-black tracking-[0.2em] text-[#0554F4] uppercase">
               Core Modules
             </span>
-            <h2 className="text-3xl lg:text-4xl font-black text-[#071321]">
+            <h2 className="text-3xl sm:text-4xl lg:text-5xl font-black text-[#041F56]">
               Built for the Realities of Kenyan Commerce
             </h2>
           </div>
 
-          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6 lg:gap-8 pt-8">
+          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6 lg:gap-8 w-full">
             {CORE_MODULES.map((mod) => {
               const Icon = mod.icon;
               return (
                 <div
                   key={mod.title}
-                  className="bg-white p-8 rounded-2xl shadow-[0_4px_20px_-4px_rgba(0,0,0,0.05)] border border-gray-100 hover:shadow-lg transition-shadow"
+                  className="bg-white p-7 sm:p-8 lg:p-9 rounded-3xl shadow-sm border border-blue-100 hover:shadow-xl hover:border-[#0554F4] transition-all flex flex-col group"
                 >
-                  <div className="w-12 h-12 bg-[#eef5ff] rounded-xl flex items-center justify-center mb-6 border border-[#d6e6ff]">
-                    <Icon className="w-6 h-6 text-[#0052FF]" />
+                  <div className="w-12 h-12 bg-blue-50 rounded-xl flex items-center justify-center mb-6 border border-blue-200 text-[#0554F4] group-hover:bg-[#0554F4] group-hover:text-white transition-all">
+                    <Icon className="w-6 h-6" />
                   </div>
-                  <h3 className="text-[17px] font-bold text-[#071321] mb-2.5">{mod.title}</h3>
-                  <p className="text-[13.5px] text-gray-500 leading-relaxed font-medium">
+                  <h3 className="text-lg sm:text-xl font-extrabold text-[#041F56] mb-2.5">
+                    {mod.title}
+                  </h3>
+                  <p className="text-sm sm:text-[15px] text-slate-600 leading-relaxed font-medium">
                     {mod.description}
                   </p>
                 </div>
@@ -120,23 +124,23 @@ export default function FeaturesPage() {
             })}
           </div>
 
-          {/* Bottom CTA Banner */}
-          <div className="mt-20 bg-white rounded-3xl p-8 lg:p-12 shadow-[0_10px_40px_-10px_rgba(0,0,0,0.08)] border border-gray-100 flex flex-col md:flex-row items-center justify-between gap-8">
-            <div className="space-y-3 max-w-xl text-center md:text-left">
-              <span className="bg-[#eef5ff] text-[#0052FF] text-[10px] font-black tracking-widest uppercase px-3 py-1.5 rounded-full">
+          {/* Bottom Edge-to-Edge CTA Banner */}
+          <div className="w-full bg-white rounded-3xl p-8 sm:p-10 lg:p-14 shadow-md border border-blue-100 flex flex-col md:flex-row items-center justify-between gap-8">
+            <div className="space-y-3 max-w-2xl text-center md:text-left">
+              <span className="bg-blue-50 text-[#0554F4] border border-blue-200 text-[10px] font-black tracking-widest uppercase px-3 py-1.5 rounded-full inline-block">
                 Get Started Today
               </span>
-              <h3 className="text-2xl lg:text-3xl font-black text-[#071321]">
+              <h3 className="text-2xl sm:text-3xl font-black text-[#041F56]">
                 Ready to Experience SokoPoint in Action?
               </h3>
-              <p className="text-sm text-gray-500 font-medium">
+              <p className="text-sm sm:text-base text-slate-600 font-medium">
                 Contact our Kilimani team or schedule a personalized walkthrough to see how SokoPoint streamlines supermarket and wholesale operations.
               </p>
             </div>
-            <div className="shrink-0">
+            <div className="shrink-0 w-full md:w-auto">
               <Link
                 href="/#contact"
-                className="px-8 py-3.5 text-sm font-bold text-white bg-[#0052FF] hover:bg-[#0043ce] rounded-xl shadow-lg transition-colors inline-block"
+                className="w-full md:w-auto px-8 py-4 text-sm sm:text-base font-bold text-white bg-[#0554F4] hover:bg-[#0441c4] rounded-xl shadow-lg shadow-blue-600/20 transition-all inline-block text-center"
               >
                 Contact Sales Team
               </Link>
