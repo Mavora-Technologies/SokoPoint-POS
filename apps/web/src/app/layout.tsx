@@ -1,14 +1,14 @@
+import type { Metadata } from 'next';
 import './globals.css';
-import { Inter } from 'next/font/google';
-import { AuthProvider } from '../context/AuthContext';
 
-const inter = Inter({ subsets: ['latin'] });
-
-export const metadata = {
-  title: 'SokoPoint-POS | Commerce Operating System',
-  description: 'AI-Powered Commerce Resource Management System',
+export const metadata: Metadata = {
+  title: 'SokoPoint POS | Enterprise Retail, Wholesale & Supermarket Management Platform',
+  description:
+    'All-in-one cloud POS and ERP operating system for Kenyan supermarkets, retail stores, mini-marts, and wholesale distributors—featuring multi-branch inventory, M-Pesa Daraja integration, wholesale tier pricing, and KRA eTIMS compliance.',
   icons: {
-    icon: '/SokoPoint POS Logo.png', // This changes the browser tab icon
+    icon: [{ url: '/SokoPoint POS Logo.png' }],
+    shortcut: ['/SokoPoint POS Logo.png'],
+    apple: [{ url: '/SokoPoint POS Logo.png' }],
   },
 };
 
@@ -18,12 +18,8 @@ export default function RootLayout({
   children: React.ReactNode;
 }) {
   return (
-    <html lang="en" className="scroll-smooth">
-      <body className={`${inter.className} antialiased bg-slate-50 text-slate-900 min-h-[100dvh] flex flex-col selection:bg-blue-600 selection:text-white overflow-x-hidden`}>
-        <AuthProvider>
-          {children}
-        </AuthProvider>
-      </body>
+    <html lang="en">
+      <body className="bg-gray-50 text-gray-900 antialiased">{children}</body>
     </html>
   );
 }
