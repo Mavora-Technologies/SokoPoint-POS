@@ -10,6 +10,7 @@ const NAV_LINKS = [
   { href: '/features', label: 'Features' },
   { href: '/hardware', label: 'Hardware' },
   { href: '/pricing', label: 'Pricing' },
+  { href: '/contact', label: 'Contact' },
 ];
 
 export default function Navbar() {
@@ -46,7 +47,7 @@ export default function Navbar() {
               <Link
                 key={item.href}
                 href={item.href}
-                className={`text-sm lg:text-[15px] font-bold transition-colors relative py-1 ${
+                className={`text-sm lg:text-[15px] font-bold transition-colors relative py-1 whitespace-nowrap ${
                   active
                     ? 'text-[#0554F4]'
                     : 'text-slate-600 hover:text-[#041F56]'
@@ -65,13 +66,13 @@ export default function Navbar() {
         <div className="hidden md:flex items-center gap-3 shrink-0">
           <Link
             href="/login"
-            className="px-4 py-2.5 text-sm font-bold text-[#041F56] hover:text-[#0554F4] rounded-xl hover:bg-blue-50/70 transition-colors"
+            className="px-4 py-2.5 text-sm font-bold text-[#041F56] hover:text-[#0554F4] rounded-xl hover:bg-blue-50/70 transition-colors whitespace-nowrap"
           >
             Sign In
           </Link>
           <Link
             href="/register"
-            className="px-5 py-2.5 text-sm font-bold text-white bg-[#0554F4] hover:bg-[#0441c4] rounded-xl shadow-sm shadow-blue-600/20 inline-flex items-center gap-1.5 transition-all active:scale-[0.98]"
+            className="px-5 py-2.5 text-sm font-bold text-white bg-[#0554F4] hover:bg-[#0441c4] rounded-xl shadow-sm shadow-blue-600/20 inline-flex items-center gap-1.5 transition-all active:scale-[0.98] whitespace-nowrap"
           >
             Start Free Trial <ArrowRight className="w-4 h-4" />
           </Link>
