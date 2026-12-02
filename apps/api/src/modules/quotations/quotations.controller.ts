@@ -1,13 +1,16 @@
 import { Request, Response } from 'express';
 import { db } from '../../db';
 import { orders, orderItems, products, branches } from '../../db/schema';
-import { eq, and, desc, inArray, or, ilike, sql } from 'drizzle-orm';
+import { eq, and, inArray, sql } from 'drizzle-orm';
 import { z } from 'zod';
 
 type AuthRequest = Request & {
   auth?: { tenantId?: string; userId?: string; branchId?: string | null; role?: string };
   user?: { tenantId?: string; userId?: string; branchId?: string | null; role?: string };
 };
+
+const rowsOf = (result: any): any[] => (Array.isArray(result) ? result : result?.rows || []);
+const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 const quoteItemSchema = z.object({
   productId: z.string().uuid(),
@@ -16,9 +19,11 @@ const quoteItemSchema = z.object({
 });
 
 const createQuoteSchema = z.object({
-  quoteNum: z.string().min(1).optional(),
+  quoteNum: z.string().min(1).max(50).optional(),
   customerId: z.string().uuid().nullable().optional(),
-  customer: z.string().min(1).default('Prospective Client'),
+  customer: z.string().min(1).max(255).default('Prospective Client'),
+  customerPin: z.string().max(40).nullable().optional(),
+  notes: z.string().max(1000).nullable().optional(),
   method: z.enum(['credit', 'bank', 'mpesa', 'cash', 'card']).default('credit'),
   items: z.array(quoteItemSchema).min(1, 'At least one item is required'),
 });
@@ -33,42 +38,92 @@ export class QuotationsController {
     try {
       const tenantId = req.auth?.tenantId || req.user?.tenantId;
       if (!tenantId) {
-        return res.status(401).json({ success: false, message: 'Unauthorized: missing tenant context' });
+        return res
+          .status(401)
+          .json({ success: false, message: 'Unauthorized: missing tenant context' });
       }
 
-      const rows = await db
-        .select()
-        .from(orders)
-        .where(
-          and(
-            eq(orders.tenantId, tenantId),
-            or(
-              ilike(orders.orderNumber, 'QTN-%'),
-              ilike(orders.orderNumber, 'INV-%'),
-              inArray(orders.status, ['quotation', 'sent', 'invoiced'])
-            )
+      const quotesRes = await db.execute(sql`
+        SELECT o.id,
+               o.tenant_id AS "tenantId",
+               o.order_number AS "orderNumber",
+               o.customer_id AS "customerId",
+               COALESCE(NULLIF(TRIM(o.customer_name), ''), c.name, 'Prospective Client') AS "customerName",
+               COALESCE(o.customer_pin, '') AS "customerPin",
+               COALESCE(b.name, 'Main Branch') AS "branchName",
+               LOWER(COALESCE(o.status, 'quotation')) AS status,
+               COALESCE(o.subtotal, 0)::float AS subtotal,
+               COALESCE(o.tax, 0)::float AS tax,
+               COALESCE(o.total, 0)::float AS total,
+               LOWER(COALESCE(o.payment_method, 'credit')) AS "paymentMethod",
+               COALESCE(o.notes, '') AS notes,
+               o.created_at AS "createdAt"
+        FROM orders o
+        LEFT JOIN customers c ON c.id = o.customer_id AND c.tenant_id = o.tenant_id
+        LEFT JOIN branches b ON b.id = o.branch_id AND b.tenant_id = o.tenant_id
+        WHERE o.tenant_id = ${tenantId}
+          AND (
+            o.order_number ILIKE 'QTN-%'
+            OR o.order_number ILIKE 'INV-%'
+            OR LOWER(COALESCE(o.status, '')) IN ('quotation', 'sent', 'invoiced')
           )
-        )
-        .orderBy(desc(orders.createdAt));
+        ORDER BY o.created_at DESC
+        LIMIT 250
+      `);
 
-      return res.status(200).json({ success: true, data: rows });
+      const quoteRows = rowsOf(quotesRes);
+      const quoteIds = quoteRows.map((q: any) => q.id).filter(Boolean);
+
+      const itemsByQuote = new Map<string, any[]>();
+      if (quoteIds.length > 0) {
+        const itemsRes = await db.execute(sql`
+          SELECT oi.id,
+                 oi.order_id AS "orderId",
+                 oi.product_id AS "productId",
+                 COALESCE(p.name, 'SKU Item') AS "productName",
+                 COALESCE(p.sku, '') AS sku,
+                 oi.quantity::int AS quantity,
+                 COALESCE(oi.unit_price, 0)::float AS "unitPrice",
+                 COALESCE(oi.subtotal, 0)::float AS subtotal
+          FROM order_items oi
+          INNER JOIN orders o ON o.id = oi.order_id
+          LEFT JOIN products p ON p.id = oi.product_id AND p.tenant_id = o.tenant_id
+          WHERE o.tenant_id = ${tenantId}
+            AND oi.order_id IN (${sql.join(quoteIds.map((id: string) => sql`${id}`), sql`, `)})
+        `);
+
+        for (const item of rowsOf(itemsRes)) {
+          const list = itemsByQuote.get(item.orderId) || [];
+          list.push(item);
+          itemsByQuote.set(item.orderId, list);
+        }
+      }
+
+      const enriched = quoteRows.map((q: any) => ({
+        ...q,
+        items: itemsByQuote.get(q.id) || [],
+      }));
+
+      return res.status(200).json({ success: true, data: enriched });
     } catch (error: any) {
       console.error('[QUOTATIONS GET ERROR]', error);
       return res.status(500).json({
         success: false,
-        message: error.message || 'Failed to load quotations',
+        message: error?.cause?.message || error?.message || 'Failed to load quotations',
       });
     }
   }
 
-  // POST /api/v1/quotations (Creates quote without deducting inventory)
+  // POST /api/v1/quotations (Creates proforma quote without deducting inventory)
   static async createQuotation(req: AuthRequest, res: Response) {
     try {
       const tenantId = req.auth?.tenantId || req.user?.tenantId;
       const userId = req.auth?.userId || req.user?.userId || null;
 
       if (!tenantId) {
-        return res.status(401).json({ success: false, message: 'Unauthorized: missing tenant context' });
+        return res
+          .status(401)
+          .json({ success: false, message: 'Unauthorized: missing tenant context' });
       }
 
       const parsed = createQuoteSchema.safeParse(req.body);
@@ -80,7 +135,7 @@ export class QuotationsController {
         });
       }
 
-      const { quoteNum, customerId, customer, method, items } = parsed.data;
+      const { quoteNum, customerId, customer, customerPin, notes, method, items } = parsed.data;
 
       let branchId = req.auth?.branchId || req.user?.branchId || null;
       if (!branchId) {
@@ -92,7 +147,9 @@ export class QuotationsController {
         branchId = firstBranch?.id || null;
       }
       if (!branchId) {
-        return res.status(400).json({ success: false, message: 'No active branch configured for this tenant.' });
+        return res
+          .status(400)
+          .json({ success: false, message: 'No active branch configured for this tenant.' });
       }
 
       const productIds = Array.from(new Set(items.map((i) => i.productId)));
@@ -117,6 +174,7 @@ export class QuotationsController {
 
         return {
           productId: prod.id,
+          productName: prod.name,
           quantity: item.quantity,
           unitPrice,
           subtotal: lineSubtotal,
@@ -126,7 +184,9 @@ export class QuotationsController {
       const taxRate = 0.16;
       const taxableBase = computedTotal / (1 + taxRate);
       const vatAmount = computedTotal - taxableBase;
-      const finalQuoteNum = quoteNum || `QTN-${Math.floor(Math.random() * 900000) + 100000}`;
+      const finalQuoteNum =
+        quoteNum ||
+        `QTN-${Date.now().toString().slice(-6)}-${Math.floor(100 + Math.random() * 900)}`;
 
       const createdQuote = await db.transaction(async (tx) => {
         const [inserted] = await tx
@@ -144,6 +204,16 @@ export class QuotationsController {
             paymentMethod: method,
           })
           .returning();
+
+        await tx.execute(sql`
+          UPDATE orders
+          SET customer_name = ${customer.trim()},
+              customer_pin = ${customerPin ? customerPin.trim().toUpperCase() : null},
+              sale_channel = 'Quotation / Proforma',
+              notes = ${notes ? notes.trim() : null},
+              updated_at = NOW()
+          WHERE id = ${inserted.id} AND tenant_id = ${tenantId}
+        `);
 
         for (const item of pricedItems) {
           await tx.insert(orderItems).values({
@@ -163,21 +233,23 @@ export class QuotationsController {
         data: {
           ...createdQuote,
           customerName: customer.trim(),
+          customerPin: customerPin ? customerPin.trim().toUpperCase() : '',
           total: Number(createdQuote.total),
           tax: Number(createdQuote.tax),
           subtotal: Number(createdQuote.subtotal),
+          items: pricedItems,
         },
       });
     } catch (error: any) {
       console.error('[QUOTATIONS POST ERROR]', error);
       return res.status(400).json({
         success: false,
-        message: error.message || 'Failed to create quotation',
+        message: error?.cause?.message || error?.message || 'Failed to create quotation',
       });
     }
   }
 
-  // PATCH /api/v1/quotations/:id/convert (Converts quotation -> Invoice & deducts stock)
+  // PATCH /api/v1/quotations/:id/convert (Converts quotation -> Tax Invoice & deducts stock)
   static async convertToInvoice(req: AuthRequest, res: Response) {
     try {
       const tenantId = req.auth?.tenantId || req.user?.tenantId;
@@ -185,7 +257,11 @@ export class QuotationsController {
         return res.status(401).json({ success: false, message: 'Unauthorized' });
       }
 
-      const quoteId = String(req.params.id);
+      const quoteId = String(req.params.id || '').trim();
+      if (!UUID_REGEX.test(quoteId)) {
+        return res.status(400).json({ success: false, message: 'Invalid quotation ID' });
+      }
+
       const [existing] = await db
         .select()
         .from(orders)
@@ -197,12 +273,14 @@ export class QuotationsController {
       }
 
       if (existing.status === 'invoiced' || existing.status === 'completed') {
-        return res.status(400).json({ success: false, message: 'Quotation is already converted to an invoice.' });
+        return res
+          .status(400)
+          .json({ success: false, message: 'Quotation is already converted to an invoice.' });
       }
 
       const invoiceNumber = existing.orderNumber.startsWith('QTN-')
         ? existing.orderNumber.replace(/^QTN-/, 'INV-')
-        : `INV-${Math.floor(Math.random() * 900000) + 100000}`;
+        : `INV-${Date.now().toString().slice(-6)}`;
 
       const updated = await db.transaction(async (tx) => {
         const [invoiced] = await tx
@@ -210,11 +288,11 @@ export class QuotationsController {
           .set({
             orderNumber: invoiceNumber,
             status: 'invoiced',
+            updatedAt: new Date(),
           })
           .where(and(eq(orders.id, quoteId), eq(orders.tenantId, tenantId)))
           .returning();
 
-        // Deduct stock in Inventory Central upon invoice conversion
         const lines = await tx.select().from(orderItems).where(eq(orderItems.orderId, quoteId));
         for (const line of lines) {
           await tx
@@ -233,7 +311,10 @@ export class QuotationsController {
       return res.status(200).json({ success: true, data: updated });
     } catch (error: any) {
       console.error('[QUOTATIONS CONVERT ERROR]', error);
-      return res.status(500).json({ success: false, message: 'Failed to convert quotation to invoice' });
+      return res.status(500).json({
+        success: false,
+        message: error?.cause?.message || error?.message || 'Failed to convert quotation to invoice',
+      });
     }
   }
 
@@ -250,10 +331,10 @@ export class QuotationsController {
         return res.status(400).json({ success: false, errors: parsed.error.format() });
       }
 
-      const quoteId = String(req.params.id);
+      const quoteId = String(req.params.id || '').trim();
       const [updated] = await db
         .update(orders)
-        .set({ status: parsed.data.status })
+        .set({ status: parsed.data.status, updatedAt: new Date() })
         .where(and(eq(orders.id, quoteId), eq(orders.tenantId, tenantId)))
         .returning();
 
