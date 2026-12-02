@@ -50,7 +50,6 @@ async function adjustProductStock(
   productId: string,
   deltaSignedQuantity: number
 ) {
-  // deltaSignedQuantity > 0 deducts stock (sale); < 0 restores stock (refund/void)
   await tx
     .update(products)
     .set({
@@ -73,6 +72,8 @@ async function adjustProductStock(
 const orderItemSchema = z.object({
   productId: z.string().uuid(),
   quantity: z.number().int().refine((q) => q !== 0, 'Quantity cannot be zero'),
+  unitPrice: z.number().min(0).optional(),
+  lineTotal: z.number().min(0).optional(),
 });
 
 const createOrderSchema = z.object({
@@ -120,7 +121,7 @@ const updateStatusSchema = z.object({
 const REVERSAL_STATUSES = new Set(['refunded', 'voided', 'cancelled']);
 
 export class OrdersController {
-  // GET /api/v1/orders (and /api/v1/sales)
+  // GET /api/v1/orders
   static async getOrders(req: AuthRequest, res: Response) {
     try {
       const tenantId = req.auth?.tenantId || req.user?.tenantId;
@@ -353,7 +354,7 @@ export class OrdersController {
     }
   }
 
-  // POST /api/v1/orders
+  // POST /api/v1/orders (Supports both Retail & Wholesale Bulk/Bundle Pricing)
   static async createOrder(req: AuthRequest, res: Response) {
     try {
       const tenantId = req.auth?.tenantId || req.user?.tenantId;
@@ -396,6 +397,8 @@ export class OrdersController {
           ? 'Wholesale Dispatch'
           : saleChannel;
 
+      const isWholesaleChannel = normalizedChannel === 'Wholesale Dispatch';
+
       let branchId = req.auth?.branchId || req.user?.branchId || null;
       if (!branchId) {
         const [firstBranch] = await db
@@ -426,9 +429,26 @@ export class OrdersController {
           throw new Error(`Product ${item.productId} not found in tenant catalog`);
         }
 
-        const unitPrice = Number(prod.sellingPrice ?? 0);
-        const signedQty = isRefund ? -Math.abs(item.quantity) : Math.abs(item.quantity);
-        const lineSubtotal = unitPrice * signedQty;
+        const absQty = Math.abs(item.quantity);
+        const signedQty = isRefund ? -absQty : absQty;
+
+        // Support negotiated bulk bundle total (e.g. 3 pairs for 1000) or wholesale unit price
+        let unitPrice = Number(prod.sellingPrice ?? 0);
+        let lineSubtotal = unitPrice * signedQty;
+
+        if (isWholesaleChannel && item.lineTotal !== undefined && Number.isFinite(item.lineTotal)) {
+          const absBundle = Math.max(0, Number(item.lineTotal));
+          lineSubtotal = isRefund ? -absBundle : absBundle;
+          unitPrice = absQty > 0 ? Number((absBundle / absQty).toFixed(2)) : 0;
+        } else if (
+          isWholesaleChannel &&
+          item.unitPrice !== undefined &&
+          Number.isFinite(item.unitPrice)
+        ) {
+          unitPrice = Math.max(0, Number(item.unitPrice));
+          lineSubtotal = unitPrice * signedQty;
+        }
+
         computedTotal += lineSubtotal;
 
         return {
@@ -444,8 +464,10 @@ export class OrdersController {
       const taxRate = 0.16;
       const taxableBase = computedTotal / (1 + taxRate);
       const vatAmount = computedTotal - taxableBase;
+      const prefix = isWholesaleChannel ? 'WHL' : 'SOKO';
       const finalReceiptNum =
-        orderNum || `SOKO-${Date.now().toString().slice(-6)}-${Math.floor(100 + Math.random() * 900)}`;
+        orderNum ||
+        `${prefix}-${Date.now().toString().slice(-6)}-${Math.floor(100 + Math.random() * 900)}`;
 
       const initialStatus = isRefund
         ? 'refunded'
@@ -521,7 +543,7 @@ export class OrdersController {
     }
   }
 
-  // PATCH /api/v1/orders/:id/status  AND  PATCH /api/v1/orders/:id
+  // PATCH /api/v1/orders/:id/status AND PATCH /api/v1/orders/:id
   static async updateStatus(req: AuthRequest, res: Response) {
     try {
       const tenantId = req.auth?.tenantId || req.user?.tenantId;
@@ -599,7 +621,6 @@ export class OrdersController {
                     updated_at AS "updatedAt"
         `);
 
-        // Automatically restore inventory once when moving an active order to refunded/voided/cancelled
         if (!wasReversed && willBeReversed) {
           const lineItems = await tx
             .select()
