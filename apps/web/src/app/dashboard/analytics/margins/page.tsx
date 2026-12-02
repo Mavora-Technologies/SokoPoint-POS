@@ -28,7 +28,16 @@ import {
 } from 'recharts';
 import api from '../../../../lib/api';
 
-type PresetRange = 'TODAY' | 'THIS_WEEK' | 'THIS_MONTH' | 'CUSTOM';
+type PresetRange =
+  | 'TODAY'
+  | 'YESTERDAY'
+  | 'THIS_WEEK'
+  | 'THIS_MONTH'
+  | 'PAST_7_DAYS'
+  | 'PAST_30_DAYS'
+  | 'CUSTOM';
+
+const SYNC_CHANNEL_NAME = 'sokopoint-pos-sync';
 
 interface SkuMarginRow {
   productId: string;
@@ -44,14 +53,26 @@ interface SkuMarginRow {
   marginPct: number;
 }
 
-const toIsoDate = (d: Date) => d.toISOString().slice(0, 10);
+// Local calendar YYYY-MM-DD (prevents UTC off-by-one shift in EAT / UTC+3)
+const toLocalDateStr = (d: Date): string => {
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${y}-${m}-${day}`;
+};
 
 const getPresetDates = (preset: Exclude<PresetRange, 'CUSTOM'>) => {
   const now = new Date();
   const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
 
   if (preset === 'TODAY') {
-    const s = toIsoDate(today);
+    const s = toLocalDateStr(today);
+    return { start: s, end: s };
+  }
+  if (preset === 'YESTERDAY') {
+    const y = new Date(today);
+    y.setDate(y.getDate() - 1);
+    const s = toLocalDateStr(y);
     return { start: s, end: s };
   }
   if (preset === 'THIS_WEEK') {
@@ -59,16 +80,27 @@ const getPresetDates = (preset: Exclude<PresetRange, 'CUSTOM'>) => {
     const diff = day === 0 ? 6 : day - 1; // Monday start
     const start = new Date(today);
     start.setDate(today.getDate() - diff);
-    return { start: toIsoDate(start), end: toIsoDate(today) };
+    return { start: toLocalDateStr(start), end: toLocalDateStr(today) };
   }
-  const start = new Date(today.getFullYear(), today.getMonth(), 1);
-  return { start: toIsoDate(start), end: toIsoDate(today) };
+  if (preset === 'THIS_MONTH') {
+    const start = new Date(today.getFullYear(), today.getMonth(), 1);
+    return { start: toLocalDateStr(start), end: toLocalDateStr(today) };
+  }
+  if (preset === 'PAST_7_DAYS') {
+    const start = new Date(today);
+    start.setDate(today.getDate() - 6);
+    return { start: toLocalDateStr(start), end: toLocalDateStr(today) };
+  }
+  // PAST_30_DAYS
+  const start = new Date(today);
+  start.setDate(today.getDate() - 29);
+  return { start: toLocalDateStr(start), end: toLocalDateStr(today) };
 };
 
 export default function AnalyticsMarginsPage() {
-  const [preset, setPreset] = useState<PresetRange>('THIS_MONTH');
-  const [startDate, setStartDate] = useState(() => getPresetDates('THIS_MONTH').start);
-  const [endDate, setEndDate] = useState(() => getPresetDates('THIS_MONTH').end);
+  const [preset, setPreset] = useState<PresetRange>('PAST_30_DAYS');
+  const [startDate, setStartDate] = useState(() => getPresetDates('PAST_30_DAYS').start);
+  const [endDate, setEndDate] = useState(() => getPresetDates('PAST_30_DAYS').end);
   const [branchId, setBranchId] = useState('ALL');
 
   const [branches, setBranches] = useState<{ id: string; name: string }[]>([]);
@@ -86,6 +118,7 @@ export default function AnalyticsMarginsPage() {
   const [skuMargins, setSkuMargins] = useState<SkuMarginRow[]>([]);
 
   const [loading, setLoading] = useState(true);
+  const [error, setError] = useState('');
   const [search, setSearch] = useState('');
   const [healthFilter, setHealthFilter] = useState<'ALL' | 'HIGH' | 'LOW'>('ALL');
 
@@ -97,10 +130,12 @@ export default function AnalyticsMarginsPage() {
 
   const loadMargins = useCallback(async () => {
     setLoading(true);
+    setError('');
     try {
-      const res = await api.get('/analytics/margins', {
-        params: { startDate, endDate, branchId },
-      });
+      const params: Record<string, string> = { startDate, endDate, branchId };
+      if (preset !== 'CUSTOM') params.preset = preset;
+
+      const res = await api.get('/analytics/margins', { params });
       const d = res.data?.data || {};
       setBranches(Array.isArray(d.branches) ? d.branches : []);
       if (d.kpis) setKpis(d.kpis);
@@ -108,15 +143,29 @@ export default function AnalyticsMarginsPage() {
       setCategoryMargins(Array.isArray(d.categoryMargins) ? d.categoryMargins : []);
       setBranchMargins(Array.isArray(d.branchMargins) ? d.branchMargins : []);
       setSkuMargins(Array.isArray(d.skuMargins) ? d.skuMargins : []);
-    } catch (err) {
+    } catch (err: any) {
       console.error('Failed to load margin intelligence', err);
+      setError(err?.response?.data?.message || 'Failed to load margin intelligence from server.');
     } finally {
       setLoading(false);
     }
-  }, [startDate, endDate, branchId]);
+  }, [preset, startDate, endDate, branchId]);
 
   useEffect(() => {
-    loadMargins();
+    void loadMargins();
+  }, [loadMargins]);
+
+  // Live two-way sync with POS checkout and Sales Ledger
+  useEffect(() => {
+    if (typeof window === 'undefined' || !('BroadcastChannel' in window)) return;
+    const channel = new BroadcastChannel(SYNC_CHANNEL_NAME);
+    channel.onmessage = (event: MessageEvent) => {
+      const msg = event.data;
+      if (msg?.type === 'ORDER_CREATED' || msg?.type === 'ORDER_UPDATED') {
+        void loadMargins();
+      }
+    };
+    return () => channel.close();
   }, [loadMargins]);
 
   const applyPreset = (next: Exclude<PresetRange, 'CUSTOM'>) => {
@@ -243,13 +292,15 @@ export default function AnalyticsMarginsPage() {
 
         <div className="flex items-center gap-2">
           <button
+            type="button"
             onClick={handleExportCsv}
             className="px-4 py-2.5 bg-white hover:bg-slate-50 border border-slate-200 text-[#041F56] text-xs font-bold rounded-xl shadow-xs inline-flex items-center gap-1.5 cursor-pointer"
           >
             <Download className="h-4 w-4" /> Export Margins CSV
           </button>
           <button
-            onClick={loadMargins}
+            type="button"
+            onClick={() => void loadMargins()}
             className="p-2.5 bg-white hover:bg-slate-50 border border-slate-200 rounded-xl text-slate-600 cursor-pointer"
             title="Refresh"
           >
@@ -258,20 +309,24 @@ export default function AnalyticsMarginsPage() {
         </div>
       </div>
 
-      {/* Dynamic Timeframe Filter Strip (TODAY, THIS WEEK, THIS MONTH) */}
-      <div className="bg-white rounded-2xl border border-slate-200/70 px-4 py-3 shadow-xs flex flex-col lg:flex-row justify-between items-stretch lg:items-center gap-3">
+      {/* Dynamic Timeframe Filter Strip */}
+      <div className="bg-white rounded-2xl border border-slate-200/70 px-4 py-3 shadow-xs flex flex-col xl:flex-row justify-between items-stretch xl:items-center gap-3">
         <div className="inline-flex items-center gap-1.5 flex-wrap">
           {(
             [
               { key: 'TODAY', label: 'TODAY' },
+              { key: 'YESTERDAY', label: 'YESTERDAY' },
               { key: 'THIS_WEEK', label: 'THIS WEEK' },
               { key: 'THIS_MONTH', label: 'THIS MONTH' },
+              { key: 'PAST_7_DAYS', label: 'PAST 7 DAYS' },
+              { key: 'PAST_30_DAYS', label: 'PAST 30 DAYS' },
             ] as const
           ).map((p) => (
             <button
+              type="button"
               key={p.key}
               onClick={() => applyPreset(p.key)}
-              className={`px-4 py-2 rounded-xl text-[11px] font-extrabold tracking-wide transition-all cursor-pointer ${
+              className={`px-3 py-2 rounded-xl text-[11px] font-extrabold tracking-wide transition-all cursor-pointer ${
                 preset === p.key
                   ? 'bg-[#041F56] text-white shadow-xs'
                   : 'bg-slate-50 text-slate-600 border border-slate-200 hover:bg-slate-100'
@@ -319,6 +374,12 @@ export default function AnalyticsMarginsPage() {
           </select>
         </div>
       </div>
+
+      {error && (
+        <div className="bg-red-50 border border-red-200 text-red-700 px-4 py-3 rounded-2xl text-xs font-bold flex items-center gap-2">
+          <AlertTriangle className="h-4 w-4 shrink-0" /> {error}
+        </div>
+      )}
 
       {loading ? (
         <div className="bg-white rounded-2xl border border-slate-200/70 p-20 text-center">
@@ -387,7 +448,6 @@ export default function AnalyticsMarginsPage() {
 
           {/* Trend Chart + Category & Branch Breakdown */}
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
-            {/* Revenue vs COGS Trend */}
             <div className="lg:col-span-7 bg-white rounded-2xl border border-slate-200/70 p-5 shadow-xs">
               <div className="mb-4">
                 <h2 className="text-sm font-extrabold text-[#041F56]">Revenue vs. COGS &amp; Gross Profit Trend</h2>
@@ -415,7 +475,6 @@ export default function AnalyticsMarginsPage() {
               </div>
             </div>
 
-            {/* Category & Branch Margins */}
             <div className="lg:col-span-5 space-y-5">
               <div className="bg-white rounded-2xl border border-slate-200/70 p-5 shadow-xs space-y-3">
                 <div className="flex justify-between items-center">
@@ -472,7 +531,9 @@ export default function AnalyticsMarginsPage() {
             <div className="px-5 py-4 border-b border-slate-100 flex flex-col md:flex-row justify-between items-stretch md:items-center gap-3">
               <div>
                 <h2 className="text-sm font-extrabold text-[#041F56]">SKU Margin &amp; Pricing Optimization Ledger</h2>
-                <p className="text-[11px] text-slate-400">Click Adjust Price on any SKU to update cost/selling prices bidirectionally</p>
+                <p className="text-[11px] text-slate-400">
+                  Click Adjust on any SKU to update cost/selling prices bidirectionally
+                </p>
               </div>
 
               <div className="flex flex-wrap items-center gap-2.5">
@@ -483,6 +544,7 @@ export default function AnalyticsMarginsPage() {
                     { key: 'LOW', label: 'Low Margin (<15%)' },
                   ].map((t) => (
                     <button
+                      type="button"
                       key={t.key}
                       onClick={() => setHealthFilter(t.key as any)}
                       className={`px-3 py-1 rounded-lg text-xs cursor-pointer ${
@@ -557,6 +619,7 @@ export default function AnalyticsMarginsPage() {
                         <td className="px-4 py-3.5">{renderMarginBadge(s.marginPct)}</td>
                         <td className="px-5 py-3.5 text-right">
                           <button
+                            type="button"
                             onClick={() => {
                               setEditingSku(s);
                               setEditCost(String(s.unitCost));
@@ -588,7 +651,11 @@ export default function AnalyticsMarginsPage() {
                   {editingSku.productName} ({editingSku.sku})
                 </p>
               </div>
-              <button onClick={() => setEditingSku(null)} className="text-slate-400 p-1 cursor-pointer">
+              <button
+                type="button"
+                onClick={() => setEditingSku(null)}
+                className="text-slate-400 p-1 cursor-pointer"
+              >
                 <X className="h-5 w-5" />
               </button>
             </div>
