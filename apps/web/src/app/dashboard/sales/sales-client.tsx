@@ -177,7 +177,6 @@ export default function SalesClient() {
   const [errorBanner, setErrorBanner] = useState('');
   const [feedbackBanner, setFeedbackBanner] = useState('');
 
-  // Dynamic filters
   const [searchQuery, setSearchQuery] = useState('');
   const [statusFilter, setStatusFilter] = useState('ALL');
   const [methodFilter, setMethodFilter] = useState('ALL');
@@ -185,7 +184,6 @@ export default function SalesClient() {
   const [dateFrom, setDateFrom] = useState('');
   const [dateTo, setDateTo] = useState('');
 
-  // Slide-over inspection & bidirectional mutation state
   const [selectedOrder, setSelectedOrder] = useState<OrderRecord | null>(null);
   const [isLoadingDetail, setIsLoadingDetail] = useState(false);
   const [isMutating, setIsMutating] = useState(false);
@@ -726,7 +724,6 @@ export default function SalesClient() {
   return (
     <div className="w-full min-h-[100dvh] bg-[#F4F7FB] overflow-x-hidden antialiased">
       <div className="w-full px-4 sm:px-6 lg:px-8 py-6 space-y-5">
-        {/* Header */}
         <div className="bg-white rounded-2xl border border-blue-100 px-5 sm:px-6 py-4 shadow-xs flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4">
           <div className="min-w-0">
             <div className="flex items-center gap-2.5 flex-wrap">
@@ -748,7 +745,6 @@ export default function SalesClient() {
             </p>
           </div>
 
-          {/* Live Sync & Export Controls */}
           <div className="flex flex-wrap items-center gap-2 shrink-0">
             <button
               type="button"
@@ -794,7 +790,6 @@ export default function SalesClient() {
           </div>
         </div>
 
-        {/* Status Banners */}
         {errorBanner && (
           <div className="w-full bg-red-50 border border-red-200 text-red-700 px-4 py-3 rounded-xl text-xs font-medium flex items-center justify-between gap-3">
             <div className="flex items-center gap-2">
@@ -827,7 +822,6 @@ export default function SalesClient() {
           </div>
         )}
 
-        {/* KPI Strip */}
         <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4 w-full">
           <div className="bg-white rounded-2xl p-4 sm:p-5 border border-blue-100 shadow-xs flex items-center justify-between gap-3">
             <div>
@@ -903,9 +897,7 @@ export default function SalesClient() {
           </div>
         </div>
 
-        {/* Main Ledger Card */}
         <div className="bg-white rounded-2xl shadow-xs ring-1 ring-blue-100 overflow-hidden flex flex-col w-full">
-          {/* Multi-Filter Toolbar */}
           <div className="p-4 border-b border-blue-100/80 bg-[#F8FAFC] w-full space-y-3">
             <div className="grid grid-cols-1 md:grid-cols-12 gap-2.5 w-full">
               <div className="relative md:col-span-5">
@@ -1044,7 +1036,6 @@ export default function SalesClient() {
             </div>
           ) : (
             <div className="w-full">
-              {/* MOBILE / TABLET VIEW */}
               <div className="block lg:hidden divide-y divide-slate-100">
                 {filteredOrders.map((order) => {
                   const displayOrderNum = (order.orderNum || order.id).replace(
@@ -1115,7 +1106,6 @@ export default function SalesClient() {
                 })}
               </div>
 
-              {/* DESKTOP VIEW */}
               <div className="hidden lg:block w-full overflow-x-auto">
                 <table className="w-full divide-y divide-slate-100">
                   <thead className="bg-[#F8FAFC]">
@@ -1228,11 +1218,9 @@ export default function SalesClient() {
         </div>
       </div>
 
-      {/* Bidirectional Order Detail & Sync Drawer */}
       {selectedOrder && (
         <div className="fixed inset-0 z-50 flex justify-end bg-[#041F56]/40 backdrop-blur-xs">
           <div className="w-full max-w-md bg-white h-full shadow-2xl flex flex-col overflow-hidden">
-            {/* Drawer Header */}
             <div className="px-5 py-4 bg-[#041F56] text-white flex items-center justify-between gap-4">
               <div className="min-w-0">
                 <span className="text-[10px] font-medium uppercase tracking-widest text-sky-300">
@@ -1265,9 +1253,7 @@ export default function SalesClient() {
               </div>
             </div>
 
-            {/* Drawer Body */}
             <div className="flex-1 overflow-y-auto p-5 space-y-5">
-              {/* Metadata Grid */}
               <div className="grid grid-cols-2 gap-3 bg-[#F8FAFC] p-4 rounded-xl border border-slate-200/80 text-xs">
                 <div>
                   <span className="text-slate-400 block text-[10px] font-medium uppercase">
@@ -1329,7 +1315,6 @@ export default function SalesClient() {
                 )}
               </div>
 
-              {/* Line Items */}
               <div className="space-y-2">
                 <h4 className="text-[11px] font-semibold uppercase tracking-wider text-slate-500">
                   Order Line Items
@@ -1380,7 +1365,6 @@ export default function SalesClient() {
                   </p>
                 )}
 
-                {/* Totals */}
                 <div className="bg-blue-50/70 border border-blue-100 rounded-xl p-3.5 flex items-center justify-between">
                   <span className="text-xs font-semibold uppercase tracking-wider text-[#041F56]">
                     Grand Total
@@ -1394,7 +1378,6 @@ export default function SalesClient() {
                 </div>
               </div>
 
-              {/* Two-Way Sync Actions */}
               <div className="space-y-3.5 pt-3 border-t border-slate-100">
                 <h4 className="text-[11px] font-semibold uppercase tracking-wider text-slate-500">
                   Sync Order Action to Database
