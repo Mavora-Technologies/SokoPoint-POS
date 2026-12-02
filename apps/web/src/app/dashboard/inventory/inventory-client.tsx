@@ -1,16 +1,33 @@
 'use client';
 
-import { useState, useEffect } from 'react';
-import { Package, Search, Loader2, AlertTriangle, CheckCircle2, SlidersHorizontal, X, Tag, Trash2 } from 'lucide-react';
+import { useState, useEffect, useCallback, useMemo } from 'react';
+import Link from 'next/link';
+import {
+  Package,
+  Search,
+  Loader2,
+  AlertTriangle,
+  CheckCircle2,
+  SlidersHorizontal,
+  X,
+  Tag,
+  Trash2,
+  RefreshCw,
+  ArrowLeftRight,
+  Boxes,
+} from 'lucide-react';
 import api from '../../../lib/api';
+
+const SYNC_CHANNEL_NAME = 'sokopoint-pos-sync';
 
 interface InventoryItem {
   id: string;
   name: string;
-  sku: string;
+  sku?: string;
   sellingPrice: number;
   stock: number;
   minimumStock: number;
+  unit?: string;
   category?: string;
   status?: string;
   imageUrl?: string;
@@ -22,315 +39,467 @@ export default function InventoryClient() {
   const [inventory, setInventory] = useState<InventoryItem[]>([]);
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedCategory, setSelectedCategory] = useState('All');
-  
+
+  // Feedback banners
+  const [successMsg, setSuccessMsg] = useState('');
+  const [errorMsg, setErrorMsg] = useState('');
+
   // Adjustment Modal State
   const [selectedItem, setSelectedItem] = useState<InventoryItem | null>(null);
   const [newStockVal, setNewStockVal] = useState('');
+  const [newMinStockVal, setNewMinStockVal] = useState('');
   const [isUpdating, setIsUpdating] = useState(false);
   const [processingId, setProcessingId] = useState<string | null>(null);
 
-  useEffect(() => { setIsMounted(true); }, []);
+  useEffect(() => {
+    setIsMounted(true);
+  }, []);
+
+  const broadcastSync = useCallback(() => {
+    if (typeof window === 'undefined' || !('BroadcastChannel' in window)) return;
+    try {
+      const channel = new BroadcastChannel(SYNC_CHANNEL_NAME);
+      channel.postMessage({
+        type: 'ORDER_UPDATED',
+        tenantId: localStorage.getItem('tenantId') || '',
+        timestamp: Date.now(),
+      });
+      channel.close();
+    } catch {
+      // Ignore unsupported environments
+    }
+  }, []);
+
+  const fetchInventory = useCallback(async (silent = false) => {
+    try {
+      if (!silent) setIsLoading(true);
+      setErrorMsg('');
+      const res = await api.get('/products?status=ACTIVE');
+      const data = res.data?.data || res.data || [];
+      setInventory(
+        Array.isArray(data)
+          ? data.filter((p: any) => p.status !== 'INACTIVE' && p.status !== 'ARCHIVED')
+          : []
+      );
+    } catch (error: any) {
+      console.error('Failed to load inventory', error);
+      setErrorMsg(error?.response?.data?.message || 'Failed to load inventory.');
+    } finally {
+      setIsLoading(false);
+    }
+  }, []);
 
   useEffect(() => {
-    const fetchInventory = async () => {
-      try {
-        setIsLoading(true);
-        const res = await api.get('/products');
-        const data = res.data?.data || res.data || [];
-        // Filter out deactivated items to keep the inventory view clean
-        setInventory(Array.isArray(data) ? data.filter((p: any) => p.status !== 'INACTIVE') : []);
-      } catch (error) {
-        console.error('Failed to load inventory', error);
-      } finally {
-        setIsLoading(false);
+    if (isMounted) void fetchInventory(false);
+  }, [isMounted, fetchInventory]);
+
+  // Bidirectional sync with POS, Products, Wholesale, and Transfers
+  useEffect(() => {
+    if (!isMounted || typeof window === 'undefined' || !('BroadcastChannel' in window)) return;
+    const channel = new BroadcastChannel(SYNC_CHANNEL_NAME);
+    channel.onmessage = (event: MessageEvent) => {
+      const msg = event.data;
+      if (msg?.type === 'ORDER_CREATED' || msg?.type === 'ORDER_UPDATED') {
+        void fetchInventory(true);
       }
     };
-    if (isMounted) fetchInventory();
-  }, [isMounted]);
+    return () => channel.close();
+  }, [isMounted, fetchInventory]);
 
   const handleUpdateStock = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!selectedItem) return;
-    
+
     try {
       setIsUpdating(true);
-      await api.put(`/products/${selectedItem.id}`, { stock: Number(newStockVal) });
-      
-      setInventory(inventory.map(item => 
-        item.id === selectedItem.id ? { ...item, stock: Number(newStockVal) } : item
-      ));
-      
+      setErrorMsg('');
+      const stockNum = Math.max(0, Number(newStockVal) || 0);
+      const minStockNum = Math.max(0, Number(newMinStockVal) || 0);
+
+      await api.put(`/products/${selectedItem.id}`, {
+        stock: stockNum,
+        minimumStock: minStockNum,
+      });
+
+      setInventory((prev) =>
+        prev.map((item) =>
+          item.id === selectedItem.id
+            ? { ...item, stock: stockNum, minimumStock: minStockNum }
+            : item
+        )
+      );
+
+      setSuccessMsg(`Stock for "${selectedItem.name}" updated to ${stockNum} ${selectedItem.unit || 'pcs'}.`);
+      setTimeout(() => setSuccessMsg(''), 3500);
       setSelectedItem(null);
       setNewStockVal('');
-    } catch (error) {
+      setNewMinStockVal('');
+      broadcastSync();
+    } catch (error: any) {
       console.error('Failed to update stock', error);
-      alert('Failed to update stock. Please try again.');
+      setErrorMsg(error?.response?.data?.message || 'Failed to update stock. Please try again.');
     } finally {
       setIsUpdating(false);
     }
   };
 
-  const handleDeactivateProduct = async (product: InventoryItem) => {
+  const handleDeleteItem = async (product: InventoryItem) => {
+    const confirmed = window.confirm(`Delete or archive "${product.name}"?`);
+    if (!confirmed) return;
+
+    setProcessingId(product.id);
+    setErrorMsg('');
     try {
-      setProcessingId(product.id);
-      const data = new FormData();
-      data.append('name', product.name);
-      data.append('category', product.category || 'General');
-      data.append('sellingPrice', product.sellingPrice.toString());
-      data.append('stock', product.stock.toString());
-      data.append('status', 'INACTIVE'); 
-      if (product.sku) data.append('sku', product.sku);
-      if (product.imageUrl) data.append('imageUrl', product.imageUrl);
-
-      await api.put(`/products/${product.id}`, data, {
-        headers: { 'Content-Type': 'multipart/form-data' },
-      });
-
-      setInventory(inventory.filter(p => p.id !== product.id));
-      alert(`Success: "${product.name}" has been deactivated. Its historical sales records remain intact.`);
-    } catch (error) {
-      console.error('Failed to deactivate product', error);
-      alert('Failed to deactivate product. Please try again.');
+      const res = await api.delete(`/products/${product.id}`);
+      setInventory((prev) => prev.filter((p) => p.id !== product.id));
+      setSuccessMsg(res.data?.message || `"${product.name}" removed from active inventory.`);
+      setTimeout(() => setSuccessMsg(''), 3500);
+      broadcastSync();
+    } catch (error: any) {
+      console.error('Delete error:', error);
+      setErrorMsg(
+        error?.response?.data?.message || 'Could not delete product. Please try again.'
+      );
     } finally {
       setProcessingId(null);
     }
   };
 
-  const handleDeleteItem = async (product: InventoryItem) => {
-    const confirmed = window.confirm(`Are you sure you want to delete "${product.name}"?`);
-    if (!confirmed) return;
+  const categories = useMemo(() => {
+    const unique = Array.from(
+      new Set(inventory.map((i) => (i.category || '').trim()).filter(Boolean))
+    ).sort((a, b) => a.localeCompare(b));
+    return ['All', ...unique];
+  }, [inventory]);
 
-    setProcessingId(product.id);
-    try {
-      await api.delete(`/products/${product.id}`);
-      setInventory(inventory.filter(p => p.id !== product.id));
-    } catch (error: any) {
-      console.error('Delete error:', error);
-      const status = error.response?.status;
-      
-      if (status === 409) {
-        const archive = window.confirm(`Action Denied: Cannot delete "${product.name}" because it has existing sales records.\n\nWould you like to DEACTIVATE this product instead? It will be removed from active inventory but its historical data will remain safe.`);
-        if (archive) {
-          await handleDeactivateProduct(product);
-        }
-      } else {
-        alert(`Error: Could not delete product. It may be locked by database constraints.`);
-      }
-    } finally {
-      if (processingId === product.id) setProcessingId(null);
-    }
-  };
+  const filtered = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    return inventory.filter((item) => {
+      const nameMatch = (item?.name || '').toLowerCase().includes(q);
+      const skuMatch = (item?.sku || '').toLowerCase().includes(q);
+      const itemCat = (item?.category || '').trim();
+      const categoryMatch = selectedCategory === 'All' || itemCat === selectedCategory;
+      return (nameMatch || skuMatch) && categoryMatch;
+    });
+  }, [inventory, searchQuery, selectedCategory]);
+
+  const kpis = useMemo(() => {
+    const totalSkus = inventory.length;
+    const outOfStock = inventory.filter((i) => Number(i.stock || 0) <= 0).length;
+    const lowStock = inventory.filter((i) => {
+      const s = Number(i.stock || 0);
+      const m = Number(i.minimumStock ?? 5);
+      return s > 0 && s <= m;
+    }).length;
+    const healthy = totalSkus - outOfStock - lowStock;
+    return { totalSkus, healthy, lowStock, outOfStock };
+  }, [inventory]);
 
   if (!isMounted) {
     return (
-      <div className="flex justify-center items-center min-h-[100dvh] w-full bg-slate-50">
-        <Loader2 className="h-10 w-10 animate-spin text-blue-600" />
+      <div className="flex justify-center items-center min-h-[100dvh] w-full bg-[#F4F7FB]">
+        <Loader2 className="h-8 w-8 animate-spin text-[#0554F4]" />
       </div>
     );
   }
 
-  const categories = ['All', ...Array.from(new Set(inventory.map(i => i.category || 'Uncategorized'))).filter(c => c !== 'Uncategorized')];
-
-  const filtered = inventory.filter(item => {
-    const nameMatch = (item?.name || '').toLowerCase().includes(searchQuery.toLowerCase());
-    const skuMatch = item?.sku ? item.sku.toLowerCase().includes(searchQuery.toLowerCase()) : false;
-    const itemCat = item?.category || 'Uncategorized';
-    const categoryMatch = selectedCategory === 'All' || itemCat === selectedCategory;
-    return (nameMatch || skuMatch) && categoryMatch;
-  });
-
   return (
-    <div className="w-full min-h-[100dvh] bg-slate-50 overflow-x-hidden">
-      <div className="max-w-[1920px] mx-auto w-full px-4 sm:px-6 lg:px-8 py-6 sm:py-8 lg:py-10 space-y-6 sm:space-y-8 lg:space-y-10">
-        
-        {/* Responsive Header */}
-        <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
-          <div className="flex-1 min-w-0">
-            <h2 className="text-2xl sm:text-3xl lg:text-4xl font-extrabold tracking-tight text-slate-900 flex items-center gap-3 truncate">
-              <div className="p-2.5 sm:p-3 bg-blue-100 rounded-xl sm:rounded-2xl text-blue-600 shrink-0">
-                <Package className="h-6 w-6 sm:h-7 sm:w-7 lg:h-8 lg:w-8" />
-              </div>
-              <span className="truncate">Inventory & Categories</span>
-            </h2>
-            <p className="mt-2 text-sm sm:text-base lg:text-lg text-slate-500 font-medium max-w-3xl">
-              Monitor real-time stock levels, filter by product categories, and manage reorders.
+    <div className="w-full min-h-[100dvh] bg-[#F4F7FB] px-4 sm:px-6 lg:px-8 py-6 space-y-5 font-sans overflow-x-hidden">
+      {/* Header Card */}
+      <div className="bg-white rounded-2xl border border-blue-100 px-6 py-5 shadow-xs flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
+        <div className="min-w-0">
+          <p className="text-[11px] font-bold text-[#0554F4] uppercase tracking-wider mb-1">
+            Inventory &amp; Warehouses &rsaquo; Inventory Central
+          </p>
+          <h1 className="text-xl sm:text-2xl font-extrabold tracking-tight text-[#041F56] flex items-center gap-2.5 truncate">
+            <Boxes className="h-6 w-6 text-[#0554F4] shrink-0" />
+            <span className="truncate">Inventory &amp; Stock Control</span>
+          </h1>
+          <p className="mt-1 text-xs text-slate-500 font-medium">
+            Monitor real-time stock levels, filter by merchandise category, and adjust par thresholds.
+          </p>
+        </div>
+
+        <div className="flex items-center gap-2 shrink-0">
+          <Link
+            href="/dashboard/inventory/transfers"
+            className="px-4 py-2 bg-white hover:bg-blue-50 text-[#041F56] border border-blue-100 rounded-xl text-xs font-bold inline-flex items-center gap-1.5 transition-colors"
+          >
+            <ArrowLeftRight className="h-3.5 w-3.5 text-[#0554F4]" /> Transfers
+          </Link>
+          <button
+            type="button"
+            onClick={() => void fetchInventory(false)}
+            className="p-2 bg-[#F4F7FB] hover:bg-blue-50 border border-blue-100 rounded-xl text-[#041F56] cursor-pointer"
+            title="Refresh stock"
+          >
+            <RefreshCw className={`h-4 w-4 text-[#0554F4] ${isLoading ? 'animate-spin' : ''}`} />
+          </button>
+        </div>
+      </div>
+
+      {/* Banners */}
+      {successMsg && (
+        <div className="bg-blue-50 border border-blue-200 text-[#041F56] px-4 py-3 rounded-2xl text-xs font-bold flex items-center justify-between gap-2">
+          <span className="inline-flex items-center gap-2">
+            <CheckCircle2 className="h-4 w-4 text-[#0554F4] shrink-0" /> {successMsg}
+          </span>
+          <button type="button" onClick={() => setSuccessMsg('')} className="cursor-pointer">
+            <X className="h-4 w-4 text-slate-400" />
+          </button>
+        </div>
+      )}
+
+      {errorMsg && (
+        <div className="bg-red-50 border border-red-200 text-red-700 px-4 py-3 rounded-2xl text-xs font-bold flex items-center justify-between gap-2">
+          <span className="inline-flex items-center gap-2">
+            <AlertTriangle className="h-4 w-4 shrink-0" /> {errorMsg}
+          </span>
+          <button type="button" onClick={() => setErrorMsg('')} className="cursor-pointer">
+            <X className="h-4 w-4 text-red-400" />
+          </button>
+        </div>
+      )}
+
+      {/* KPI Strip */}
+      <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
+        <div className="bg-white rounded-2xl border border-blue-100 p-4 shadow-xs">
+          <p className="text-[10px] font-bold text-slate-400 uppercase tracking-wider">TRACKED SKUS</p>
+          <p className="text-xl font-black text-[#041F56] font-mono mt-1">{kpis.totalSkus}</p>
+        </div>
+        <div className="bg-white rounded-2xl border border-blue-100 p-4 shadow-xs">
+          <p className="text-[10px] font-bold text-emerald-600 uppercase tracking-wider">HEALTHY STOCK</p>
+          <p className="text-xl font-black text-emerald-600 font-mono mt-1">{kpis.healthy}</p>
+        </div>
+        <div className="bg-white rounded-2xl border border-blue-100 p-4 shadow-xs">
+          <p className="text-[10px] font-bold text-amber-600 uppercase tracking-wider">LOW STOCK</p>
+          <p className="text-xl font-black text-amber-600 font-mono mt-1">{kpis.lowStock}</p>
+        </div>
+        <div className="bg-white rounded-2xl border border-blue-100 p-4 shadow-xs">
+          <p className="text-[10px] font-bold text-red-600 uppercase tracking-wider">OUT OF STOCK</p>
+          <p className="text-xl font-black text-red-600 font-mono mt-1">{kpis.outOfStock}</p>
+        </div>
+      </div>
+
+      {/* Category Filter Pills */}
+      <div className="flex items-center gap-2 overflow-x-auto pb-1">
+        {categories.map((cat) => (
+          <button
+            type="button"
+            key={cat}
+            onClick={() => setSelectedCategory(cat)}
+            className={`px-3.5 py-1.5 rounded-full text-xs font-bold whitespace-nowrap transition-all cursor-pointer ${
+              selectedCategory === cat
+                ? 'bg-[#041F56] text-white shadow-xs'
+                : 'bg-white text-slate-600 hover:bg-blue-50 hover:text-[#041F56] border border-blue-100'
+            }`}
+          >
+            {cat}
+          </button>
+        ))}
+      </div>
+
+      {/* Main Content Card */}
+      <div className="bg-white rounded-2xl shadow-xs border border-blue-100 overflow-hidden flex flex-col w-full">
+        {/* Search Bar */}
+        <div className="p-4 border-b border-blue-100/70 bg-[#F8FAFC] flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="relative w-full sm:max-w-md">
+            <Search className="absolute left-3.5 top-1/2 -translate-y-1/2 h-4 w-4 text-slate-400" />
+            <input
+              type="text"
+              placeholder="Search inventory by product name or SKU..."
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              className="w-full pl-10 pr-4 py-2 bg-white border border-blue-100 rounded-xl focus:ring-2 focus:ring-[#0554F4] text-xs sm:text-sm outline-none transition-all placeholder:text-slate-400"
+            />
+          </div>
+          <span className="text-xs font-bold text-slate-400">
+            Showing {filtered.length} of {inventory.length} SKUs
+          </span>
+        </div>
+
+        {isLoading ? (
+          <div className="flex justify-center items-center h-[36vh] w-full">
+            <Loader2 className="h-8 w-8 animate-spin text-[#0554F4]" />
+          </div>
+        ) : filtered.length === 0 ? (
+          <div className="flex flex-col items-center justify-center h-[36vh] text-slate-500 p-6 text-center">
+            <Package className="h-12 w-12 text-blue-200 mb-3" />
+            <p className="text-sm font-bold text-[#041F56]">No inventory items found</p>
+            <p className="mt-1 text-xs text-slate-400">
+              Try adjusting your search criteria or category filter.
             </p>
           </div>
-        </div>
+        ) : (
+          <div className="w-full">
+            {/* MOBILE VIEW */}
+            <div className="block md:hidden divide-y divide-slate-100">
+              {filtered.map((item) => {
+                const stockCount = typeof item.stock === 'number' ? item.stock : 0;
+                const minStock = typeof item.minimumStock === 'number' ? item.minimumStock : 5;
+                const isOut = stockCount <= 0;
+                const isLow = stockCount > 0 && stockCount <= minStock;
 
-        {/* Category Filter Tabs */}
-        <div className="flex flex-wrap gap-2 sm:gap-3 w-full">
-          {categories.map(cat => (
-            <button
-              key={cat}
-              onClick={() => setSelectedCategory(cat)}
-              className={`px-4 sm:px-5 py-2.5 sm:py-3 rounded-xl sm:rounded-2xl text-xs sm:text-sm font-bold transition-all ${
-                selectedCategory === cat 
-                  ? 'bg-blue-600 text-white shadow-md shadow-blue-600/20' 
-                  : 'bg-white text-slate-600 hover:bg-slate-100 ring-1 ring-slate-200'
-              }`}
-            >
-              {cat}
-            </button>
-          ))}
-        </div>
-
-        {/* Main Content Card */}
-        <div className="bg-white rounded-2xl lg:rounded-3xl shadow-sm ring-1 ring-slate-200 overflow-hidden flex flex-col w-full">
-          
-          {/* Edge-to-edge Search Bar */}
-          <div className="p-4 sm:p-5 lg:p-6 border-b border-slate-100 bg-slate-50/50 w-full">
-            <div className="relative w-full max-w-2xl">
-              <Search className="absolute left-4 top-1/2 -translate-y-1/2 h-5 w-5 text-slate-400" />
-              <input
-                type="text"
-                placeholder="Search inventory by real name or SKU..."
-                value={searchQuery}
-                onChange={e => setSearchQuery(e.target.value)}
-                className="w-full pl-12 pr-4 py-3 sm:py-3.5 bg-white border border-slate-200 rounded-xl sm:rounded-2xl focus:ring-2 focus:ring-blue-600 focus:border-blue-600 text-sm sm:text-base outline-none transition-all shadow-sm placeholder:text-slate-400"
-              />
-            </div>
-          </div>
-
-          {isLoading ? (
-            <div className="flex justify-center items-center h-[40vh] w-full">
-              <Loader2 className="h-10 w-10 lg:h-12 lg:w-12 animate-spin text-blue-600" />
-            </div>
-          ) : filtered.length === 0 ? (
-            <div className="flex flex-col items-center justify-center h-[40vh] text-slate-500 p-6 text-center">
-              <div className="h-20 w-20 lg:h-24 lg:w-24 bg-slate-50 rounded-full flex items-center justify-center mb-4 lg:mb-6 shadow-inner border border-slate-100">
-                <Package className="h-10 w-10 lg:h-12 lg:w-12 text-slate-300" />
-              </div>
-              <p className="text-lg lg:text-xl font-bold text-slate-700">No inventory items found</p>
-              <p className="mt-2 text-sm lg:text-base text-slate-400">Try adjusting your search criteria or category filter.</p>
-            </div>
-          ) : (
-            <div className="w-full">
-              {/* MOBILE/TABLET VIEW */}
-              <div className="block md:hidden divide-y divide-slate-100">
-                {filtered.map(item => {
-                  const stockCount = typeof item.stock === 'number' ? item.stock : 0;
-                  const minStock = typeof item.minimumStock === 'number' ? item.minimumStock : 5;
-                  const isLow = stockCount <= minStock;
-
-                  return (
-                    <div key={item.id} className="p-4 sm:p-5 hover:bg-slate-50/80 transition-colors space-y-3">
-                      <div className="flex justify-between items-start gap-3">
-                        <div className="min-w-0">
-                          <h4 className="text-base font-bold text-slate-900 truncate">{item.name || 'Unnamed Product'}</h4>
-                          <p className="text-xs sm:text-sm font-mono text-slate-400 mt-0.5 truncate">SKU: {item.sku || 'N/A'}</p>
-                        </div>
-                        <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-bold bg-blue-50 text-blue-700 ring-1 ring-inset ring-blue-600/20 shrink-0">
-                          <Tag className="h-3 w-3" /> {item.category || 'General'}
-                        </span>
+                return (
+                  <div key={item.id} className="p-4 hover:bg-blue-50/30 transition-colors space-y-2.5">
+                    <div className="flex justify-between items-start gap-2">
+                      <div className="min-w-0">
+                        <h4 className="text-sm font-bold text-[#041F56] truncate">
+                          {item.name || 'Unnamed Product'}
+                        </h4>
+                        <p className="text-[11px] font-mono text-slate-400">
+                          SKU: {item.sku || 'N/A'}
+                        </p>
                       </div>
-                      <div className="flex justify-between items-center pt-2 border-t border-slate-100">
-                        <div>
-                          <span className="text-xs font-bold text-slate-400 uppercase tracking-wider block">Stock Level</span>
-                          <span className="text-base font-black text-slate-900">{stockCount} units</span>
-                          <div className="mt-1">
-                            {isLow ? (
-                              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-bold bg-red-50 text-red-700">
-                                <AlertTriangle className="h-3 w-3" /> Low Stock
-                              </span>
-                            ) : (
-                              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-bold bg-green-50 text-green-700">
-                                <CheckCircle2 className="h-3 w-3" /> Healthy
-                              </span>
-                            )}
-                          </div>
-                        </div>
-                        <div className="flex items-center gap-2">
-                          <button 
-                            onClick={() => handleDeleteItem(item)}
-                            disabled={processingId === item.id}
-                            className="p-2.5 text-red-600 hover:bg-red-50 rounded-xl transition-colors disabled:opacity-50"
-                          >
-                            {processingId === item.id ? <Loader2 className="h-5 w-5 animate-spin" /> : <Trash2 className="h-5 w-5" />}
-                          </button>
-                          <button 
-                            onClick={() => { setSelectedItem(item); setNewStockVal(stockCount.toString()); }}
-                            className="inline-flex items-center gap-1.5 px-4 py-2.5 bg-blue-50 text-blue-600 hover:bg-blue-100 font-bold rounded-xl text-xs transition-colors shadow-sm active:scale-95"
-                          >
-                            <SlidersHorizontal className="h-4 w-4" /> Adjust
-                          </button>
-                        </div>
+                      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-bold bg-blue-50 text-[#0554F4] border border-blue-200/70 shrink-0">
+                        <Tag className="h-2.5 w-2.5" /> {item.category || 'General'}
+                      </span>
+                    </div>
+
+                    <div className="flex justify-between items-center pt-2 border-t border-slate-100">
+                      <div className="flex items-center gap-2">
+                        <span className="text-xs font-black font-mono text-[#041F56]">
+                          {stockCount} {item.unit || 'pcs'}
+                        </span>
+                        {isOut ? (
+                          <span className="px-2 py-0.5 rounded-md text-[10px] font-bold bg-red-50 text-red-700">
+                            Out of Stock
+                          </span>
+                        ) : isLow ? (
+                          <span className="px-2 py-0.5 rounded-md text-[10px] font-bold bg-amber-50 text-amber-700">
+                            Low Stock
+                          </span>
+                        ) : (
+                          <span className="px-2 py-0.5 rounded-md text-[10px] font-bold bg-emerald-50 text-emerald-700">
+                            Healthy
+                          </span>
+                        )}
+                      </div>
+
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => void handleDeleteItem(item)}
+                          disabled={processingId === item.id}
+                          className="p-2 text-red-600 hover:bg-red-50 rounded-lg cursor-pointer disabled:opacity-50"
+                        >
+                          {processingId === item.id ? (
+                            <Loader2 className="h-4 w-4 animate-spin" />
+                          ) : (
+                            <Trash2 className="h-4 w-4" />
+                          )}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setSelectedItem(item);
+                            setNewStockVal(String(stockCount));
+                            setNewMinStockVal(String(minStock));
+                          }}
+                          className="inline-flex items-center gap-1 px-3 py-1.5 bg-blue-50 text-[#0554F4] hover:bg-blue-100 font-bold rounded-lg text-xs cursor-pointer"
+                        >
+                          <SlidersHorizontal className="h-3.5 w-3.5" /> Adjust
+                        </button>
                       </div>
                     </div>
-                  );
-                })}
-              </div>
+                  </div>
+                );
+              })}
+            </div>
 
-              {/* DESKTOP VIEW */}
-              <table className="hidden md:table min-w-full divide-y divide-slate-200">
-                <thead className="bg-slate-50/80">
+            {/* DESKTOP TABLE */}
+            <div className="hidden md:block overflow-x-auto">
+              <table className="w-full divide-y divide-blue-100 text-left">
+                <thead className="bg-[#F8FAFC]">
                   <tr>
-                    <th className="py-4 pl-6 lg:pl-8 pr-3 text-left text-xs lg:text-sm font-bold text-slate-500 uppercase tracking-wider w-1/3">
+                    <th className="py-3.5 pl-6 pr-3 text-[10px] font-extrabold text-slate-500 uppercase tracking-wider">
                       Product Name
                     </th>
-                    <th className="px-3 py-4 text-left text-xs lg:text-sm font-bold text-slate-500 uppercase tracking-wider">
+                    <th className="px-3 py-3.5 text-[10px] font-extrabold text-slate-500 uppercase tracking-wider">
                       SKU
                     </th>
-                    <th className="px-3 py-4 text-left text-xs lg:text-sm font-bold text-slate-500 uppercase tracking-wider">
+                    <th className="px-3 py-3.5 text-[10px] font-extrabold text-slate-500 uppercase tracking-wider">
                       Category
                     </th>
-                    <th className="px-3 py-4 text-left text-xs lg:text-sm font-bold text-slate-500 uppercase tracking-wider">
+                    <th className="px-3 py-3.5 text-[10px] font-extrabold text-slate-500 uppercase tracking-wider text-right">
                       In Stock
                     </th>
-                    <th className="px-3 py-4 text-left text-xs lg:text-sm font-bold text-slate-500 uppercase tracking-wider">
+                    <th className="px-3 py-3.5 text-[10px] font-extrabold text-slate-500 uppercase tracking-wider text-right">
+                      Par Min
+                    </th>
+                    <th className="px-3 py-3.5 text-[10px] font-extrabold text-slate-500 uppercase tracking-wider">
                       Status
                     </th>
-                    <th className="px-3 py-4 text-right text-xs lg:text-sm font-bold text-slate-500 uppercase tracking-wider pr-6 lg:pr-8">
+                    <th className="py-3.5 pl-3 pr-6 text-right text-[10px] font-extrabold text-slate-500 uppercase tracking-wider">
                       Action
                     </th>
                   </tr>
                 </thead>
-                <tbody className="divide-y divide-slate-100 bg-white">
-                  {filtered.map(item => {
+                <tbody className="divide-y divide-slate-100 bg-white text-xs">
+                  {filtered.map((item) => {
                     const stockCount = typeof item.stock === 'number' ? item.stock : 0;
                     const minStock = typeof item.minimumStock === 'number' ? item.minimumStock : 5;
-                    const isLow = stockCount <= minStock;
+                    const isOut = stockCount <= 0;
+                    const isLow = stockCount > 0 && stockCount <= minStock;
 
                     return (
-                      <tr key={item.id} className="hover:bg-slate-50/80 transition-colors group">
-                        <td className="py-4 pl-6 lg:pl-8 pr-3 text-sm lg:text-base font-bold text-slate-900 align-middle">
+                      <tr key={item.id} className="hover:bg-blue-50/40 transition-colors">
+                        <td className="py-3.5 pl-6 pr-3 font-bold text-[#041F56] align-middle">
                           {item.name || 'Unnamed Product'}
                         </td>
-                        <td className="px-3 py-4 text-sm lg:text-base font-mono text-slate-400 align-middle">
+                        <td className="px-3 py-3.5 font-mono text-[11px] text-slate-400 align-middle">
                           {item.sku || 'N/A'}
                         </td>
-                        <td className="px-3 py-4 text-sm align-middle">
-                          <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-lg text-xs lg:text-sm font-bold bg-blue-50 text-blue-700 ring-1 ring-inset ring-blue-600/20">
-                            <Tag className="h-3.5 w-3.5 lg:h-4 lg:w-4" /> {item.category || 'General'}
+                        <td className="px-3 py-3.5 align-middle">
+                          <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-md text-[11px] font-bold bg-blue-50 text-[#0554F4] border border-blue-200/70">
+                            <Tag className="h-3 w-3" /> {item.category || 'General'}
                           </span>
                         </td>
-                        <td className="px-3 py-4 text-sm lg:text-base font-black text-slate-900 align-middle">
-                          {stockCount} units
+                        <td className="px-3 py-3.5 text-right font-mono font-black text-[#041F56] align-middle">
+                          {stockCount} {item.unit || 'pcs'}
                         </td>
-                        <td className="px-3 py-4 text-sm align-middle">
-                          {isLow ? (
-                            <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-lg text-xs lg:text-sm font-bold bg-red-50 text-red-700 ring-1 ring-inset ring-red-600/20">
-                              <AlertTriangle className="h-4 w-4" /> Low Stock
+                        <td className="px-3 py-3.5 text-right font-mono text-slate-500 align-middle">
+                          {minStock}
+                        </td>
+                        <td className="px-3 py-3.5 align-middle">
+                          {isOut ? (
+                            <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-md text-[10px] font-extrabold uppercase bg-red-50 text-red-700">
+                              <AlertTriangle className="h-3 w-3" /> Out of Stock
+                            </span>
+                          ) : isLow ? (
+                            <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-md text-[10px] font-extrabold uppercase bg-amber-50 text-amber-700">
+                              <AlertTriangle className="h-3 w-3" /> Low Stock
                             </span>
                           ) : (
-                            <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-lg text-xs lg:text-sm font-bold bg-green-50 text-green-700 ring-1 ring-inset ring-green-600/20">
-                              <CheckCircle2 className="h-4 w-4" /> Healthy
+                            <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-md text-[10px] font-extrabold uppercase bg-emerald-50 text-emerald-700">
+                              <CheckCircle2 className="h-3 w-3" /> Healthy
                             </span>
                           )}
                         </td>
-                        <td className="px-3 py-4 text-sm text-right pr-6 lg:pr-8 align-middle flex items-center justify-end gap-2">
-                          <button 
-                            onClick={() => handleDeleteItem(item)}
+                        <td className="py-3.5 pl-3 pr-6 text-right align-middle whitespace-nowrap space-x-1.5">
+                          <button
+                            type="button"
+                            onClick={() => void handleDeleteItem(item)}
                             disabled={processingId === item.id}
-                            className="p-2.5 text-red-600 hover:bg-red-50 rounded-xl transition-colors disabled:opacity-50"
+                            className="p-1.5 text-red-600 hover:bg-red-50 rounded-lg transition-colors inline-flex items-center disabled:opacity-50 cursor-pointer"
+                            title="Delete or archive"
                           >
-                            {processingId === item.id ? <Loader2 className="h-5 w-5 animate-spin" /> : <Trash2 className="h-5 w-5" />}
+                            {processingId === item.id ? (
+                              <Loader2 className="h-4 w-4 animate-spin" />
+                            ) : (
+                              <Trash2 className="h-4 w-4" />
+                            )}
                           </button>
-                          <button 
-                            onClick={() => { setSelectedItem(item); setNewStockVal(stockCount.toString()); }}
-                            className="inline-flex items-center gap-1.5 px-4 py-2 bg-blue-50 text-blue-600 hover:bg-blue-100 font-bold rounded-xl text-xs lg:text-sm transition-colors shadow-sm active:scale-95"
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setSelectedItem(item);
+                              setNewStockVal(String(stockCount));
+                              setNewMinStockVal(String(minStock));
+                            }}
+                            className="inline-flex items-center gap-1 px-3 py-1.5 bg-blue-50 text-[#0554F4] hover:bg-[#0554F4] hover:text-white font-bold rounded-lg text-[11px] transition-colors cursor-pointer"
                           >
-                            <SlidersHorizontal className="h-4 w-4" /> Adjust Stock
+                            <SlidersHorizontal className="h-3.5 w-3.5" /> Adjust Stock
                           </button>
                         </td>
                       </tr>
@@ -339,71 +508,89 @@ export default function InventoryClient() {
                 </tbody>
               </table>
             </div>
-          )}
-        </div>
-
-        {/* Responsive Adjustment Modal */}
-        {selectedItem && (
-          <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/60 backdrop-blur-sm p-4 sm:p-6 overflow-y-auto custom-scrollbar">
-            <div className="bg-white w-full max-w-md lg:max-w-lg rounded-2xl sm:rounded-3xl shadow-2xl overflow-hidden flex flex-col my-auto">
-              
-              <div className="flex items-center justify-between p-5 sm:p-6 lg:p-8 border-b border-slate-100 bg-white sticky top-0 z-10">
-                <h3 className="text-xl sm:text-2xl font-extrabold text-slate-900 flex items-center gap-3">
-                  <SlidersHorizontal className="h-6 w-6 text-blue-600" /> Adjust Stock Level
-                </h3>
-                <button 
-                  onClick={() => setSelectedItem(null)} 
-                  className="text-slate-400 hover:text-slate-600 hover:bg-slate-100 p-2 rounded-full transition-colors"
-                >
-                  <X className="h-6 w-6" />
-                </button>
-              </div>
-
-              <div className="p-5 sm:p-6 lg:p-8">
-                <p className="text-sm sm:text-base text-slate-600 mb-6">
-                  Editing stock count for <span className="font-bold text-slate-900">{selectedItem.name}</span>
-                </p>
-
-                <form onSubmit={handleUpdateStock} className="space-y-5 sm:space-y-6">
-                  <div>
-                    <label className="block text-sm sm:text-base font-bold text-slate-700 mb-2">New Stock Quantity</label>
-                    <input 
-                      required 
-                      type="number" 
-                      min="0" 
-                      value={newStockVal} 
-                      onChange={e => setNewStockVal(e.target.value)} 
-                      disabled={isUpdating}
-                      className="w-full rounded-xl sm:rounded-2xl border border-slate-200 py-3 sm:py-3.5 px-4 text-slate-900 focus:ring-2 focus:ring-blue-600 focus:border-blue-600 outline-none transition-all text-sm sm:text-base shadow-sm disabled:opacity-50" 
-                    />
-                  </div>
-
-                  <div className="pt-6 border-t border-slate-100 mt-8 flex flex-col sm:flex-row justify-end gap-3 sm:gap-4">
-                    <button 
-                      type="button" 
-                      onClick={() => setSelectedItem(null)} 
-                      disabled={isUpdating}
-                      className="w-full sm:w-auto px-6 py-3.5 sm:py-3 text-sm sm:text-base font-bold text-slate-700 hover:bg-slate-100 rounded-xl sm:rounded-2xl transition-colors disabled:opacity-50"
-                    >
-                      Cancel
-                    </button>
-                    <button 
-                      type="submit" 
-                      disabled={isUpdating}
-                      className="w-full sm:w-auto px-6 py-3.5 sm:py-3 text-sm sm:text-base font-bold text-white bg-blue-600 hover:bg-blue-700 rounded-xl sm:rounded-2xl flex items-center justify-center transition-colors shadow-md shadow-blue-600/20 disabled:opacity-50"
-                    >
-                      {isUpdating ? <Loader2 className="mr-2 h-5 w-5 animate-spin" /> : <CheckCircle2 className="mr-2 h-5 w-5" />}
-                      Update Stock
-                    </button>
-                  </div>
-                </form>
-              </div>
-
-            </div>
           </div>
         )}
-
       </div>
+
+      {/* Compact Stock Adjustment Modal */}
+      {selectedItem && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-[#041F56]/60 backdrop-blur-xs p-4">
+          <div className="bg-white w-full max-w-md rounded-2xl shadow-2xl border border-blue-100 overflow-hidden">
+            <div className="flex items-center justify-between px-5 py-4 bg-[#041F56] text-white">
+              <h3 className="text-sm font-extrabold flex items-center gap-2">
+                <SlidersHorizontal className="h-4 w-4 text-sky-400" /> Adjust Stock Level
+              </h3>
+              <button
+                type="button"
+                onClick={() => setSelectedItem(null)}
+                className="text-blue-200 hover:text-white p-1 rounded-lg hover:bg-white/10 cursor-pointer"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <form onSubmit={handleUpdateStock} className="p-5 space-y-4">
+              <p className="text-xs text-slate-500">
+                Updating inventory count for{' '}
+                <span className="font-bold text-[#041F56]">{selectedItem.name}</span>
+              </p>
+
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-bold text-[#041F56] mb-1">
+                    Stock Quantity *
+                  </label>
+                  <input
+                    required
+                    type="number"
+                    min="0"
+                    value={newStockVal}
+                    onChange={(e) => setNewStockVal(e.target.value)}
+                    disabled={isUpdating}
+                    className="w-full rounded-xl border border-blue-100 bg-[#F8FAFC] focus:bg-white py-2.5 px-3.5 text-sm font-mono font-bold text-[#041F56] focus:ring-2 focus:ring-[#0554F4] outline-none disabled:opacity-50"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-bold text-[#041F56] mb-1">
+                    Par Min Threshold
+                  </label>
+                  <input
+                    type="number"
+                    min="0"
+                    value={newMinStockVal}
+                    onChange={(e) => setNewMinStockVal(e.target.value)}
+                    disabled={isUpdating}
+                    className="w-full rounded-xl border border-blue-100 bg-[#F8FAFC] focus:bg-white py-2.5 px-3.5 text-sm font-mono text-[#041F56] focus:ring-2 focus:ring-[#0554F4] outline-none disabled:opacity-50"
+                  />
+                </div>
+              </div>
+
+              <div className="pt-3 border-t border-slate-100 flex justify-end gap-2.5">
+                <button
+                  type="button"
+                  onClick={() => setSelectedItem(null)}
+                  disabled={isUpdating}
+                  className="px-4 py-2 text-xs font-bold text-slate-600 hover:bg-slate-100 rounded-xl cursor-pointer disabled:opacity-50"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={isUpdating}
+                  className="px-5 py-2 text-xs font-bold text-white bg-[#0554F4] hover:bg-[#0441c4] rounded-xl inline-flex items-center gap-1.5 shadow-md disabled:opacity-50 cursor-pointer"
+                >
+                  {isUpdating ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <CheckCircle2 className="h-3.5 w-3.5" />
+                  )}
+                  Update Stock
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
