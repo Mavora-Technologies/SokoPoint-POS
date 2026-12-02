@@ -8,6 +8,62 @@ type AuthRequest = Request & {
 };
 
 const rowsOf = (result: any): any[] => (Array.isArray(result) ? result : result?.rows || []);
+const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function formatLocalYmd(date: Date): string {
+  const y = date.getFullYear();
+  const m = String(date.getMonth() + 1).padStart(2, '0');
+  const d = String(date.getDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+}
+
+function getNairobiToday(): Date {
+  const nowStr = new Date().toLocaleDateString('en-CA', { timeZone: 'Africa/Nairobi' });
+  const [y, m, d] = nowStr.split('-').map(Number);
+  return new Date(y, m - 1, d);
+}
+
+function resolveDateRange(req: Request): { startDate: string; endDate: string; preset: string } {
+  const preset = String(req.query.preset || '').toUpperCase().trim();
+  const today = getNairobiToday();
+
+  if (preset === 'TODAY') {
+    const s = formatLocalYmd(today);
+    return { startDate: s, endDate: s, preset };
+  }
+  if (preset === 'YESTERDAY') {
+    const y = new Date(today);
+    y.setDate(y.getDate() - 1);
+    const s = formatLocalYmd(y);
+    return { startDate: s, endDate: s, preset };
+  }
+  if (preset === 'THIS_WEEK') {
+    const day = today.getDay();
+    const diff = day === 0 ? 6 : day - 1; // Monday start
+    const start = new Date(today);
+    start.setDate(today.getDate() - diff);
+    return { startDate: formatLocalYmd(start), endDate: formatLocalYmd(today), preset };
+  }
+  if (preset === 'THIS_MONTH') {
+    const start = new Date(today.getFullYear(), today.getMonth(), 1);
+    return { startDate: formatLocalYmd(start), endDate: formatLocalYmd(today), preset };
+  }
+  if (preset === 'PAST_7_DAYS') {
+    const start = new Date(today);
+    start.setDate(today.getDate() - 6);
+    return { startDate: formatLocalYmd(start), endDate: formatLocalYmd(today), preset };
+  }
+  if (preset === 'PAST_30_DAYS') {
+    const start = new Date(today);
+    start.setDate(today.getDate() - 29);
+    return { startDate: formatLocalYmd(start), endDate: formatLocalYmd(today), preset };
+  }
+
+  const todayStr = formatLocalYmd(today);
+  const startDate = String(req.query.startDate || todayStr).slice(0, 10);
+  const endDate = String(req.query.endDate || todayStr).slice(0, 10);
+  return { startDate, endDate, preset: 'CUSTOM' };
+}
 
 export const getSalesOverview = async (req: AuthRequest, res: Response) => {
   try {
@@ -16,14 +72,15 @@ export const getSalesOverview = async (req: AuthRequest, res: Response) => {
       return res.status(401).json({ success: false, message: 'Unauthorized: missing tenant context' });
     }
 
-    const todayStr = new Date().toISOString().slice(0, 10);
-    const startDate = String(req.query.startDate || todayStr).slice(0, 10);
-    const endDate = String(req.query.endDate || todayStr).slice(0, 10);
-    const branchId = String(req.query.branchId || 'ALL');
+    const { startDate, endDate, preset } = resolveDateRange(req);
+    const branchId = String(req.query.branchId || 'ALL').trim();
+    const hasBranch = branchId !== 'ALL' && UUID_REGEX.test(branchId);
 
-    const startTs = `${startDate} 00:00:00`;
-    const endTs = `${endDate} 23:59:59`;
-    const hasBranch = branchId !== 'ALL' && branchId.trim() !== '';
+    // Compare in Africa/Nairobi local date so EAT orders never fall outside the selected day
+    const dateFilter = sql`
+      (o.created_at AT TIME ZONE 'UTC' AT TIME ZONE 'Africa/Nairobi')::date >= ${startDate}::date
+      AND (o.created_at AT TIME ZONE 'UTC' AT TIME ZONE 'Africa/Nairobi')::date <= ${endDate}::date
+    `;
 
     const [
       branchesRes,
@@ -45,36 +102,34 @@ export const getSalesOverview = async (req: AuthRequest, res: Response) => {
       // 2. Summary KPIs
       db.execute(sql`
         SELECT
-          COALESCE(SUM(CASE WHEN LOWER(COALESCE(status, 'completed')) NOT IN ('cancelled', 'refunded') THEN total ELSE 0 END), 0)::float AS "grossSales",
-          COALESCE(SUM(CASE WHEN LOWER(COALESCE(status, 'completed')) NOT IN ('cancelled', 'refunded') THEN subtotal ELSE 0 END), 0)::float AS "netSales",
-          COALESCE(SUM(CASE WHEN LOWER(COALESCE(status, 'completed')) NOT IN ('cancelled', 'refunded') THEN tax ELSE 0 END), 0)::float AS "totalTax",
-          COALESCE(SUM(CASE WHEN LOWER(COALESCE(status, 'completed')) IN ('cancelled', 'refunded') THEN total ELSE 0 END), 0)::float AS "voidedAmount",
-          COUNT(*) FILTER (WHERE LOWER(COALESCE(status, 'completed')) IN ('cancelled', 'refunded'))::int AS "voidedCount",
-          COUNT(*) FILTER (WHERE LOWER(COALESCE(status, 'completed')) NOT IN ('cancelled', 'refunded'))::int AS "fulfilledOrders",
+          COALESCE(SUM(CASE WHEN LOWER(COALESCE(o.status, 'completed')) NOT IN ('cancelled', 'refunded', 'voided') THEN o.total ELSE 0 END), 0)::float AS "grossSales",
+          COALESCE(SUM(CASE WHEN LOWER(COALESCE(o.status, 'completed')) NOT IN ('cancelled', 'refunded', 'voided') THEN o.subtotal ELSE 0 END), 0)::float AS "netSales",
+          COALESCE(SUM(CASE WHEN LOWER(COALESCE(o.status, 'completed')) NOT IN ('cancelled', 'refunded', 'voided') THEN o.tax ELSE 0 END), 0)::float AS "totalTax",
+          COALESCE(SUM(CASE WHEN LOWER(COALESCE(o.status, 'completed')) IN ('cancelled', 'refunded', 'voided') THEN ABS(o.total) ELSE 0 END), 0)::float AS "voidedAmount",
+          COUNT(*) FILTER (WHERE LOWER(COALESCE(o.status, 'completed')) IN ('cancelled', 'refunded', 'voided'))::int AS "voidedCount",
+          COUNT(*) FILTER (WHERE LOWER(COALESCE(o.status, 'completed')) NOT IN ('cancelled', 'refunded', 'voided'))::int AS "fulfilledOrders",
           COUNT(*)::int AS "totalOrders",
-          COUNT(DISTINCT branch_id)::int AS "activeBranches"
-        FROM orders
-        WHERE tenant_id = ${tenantId}
-          AND created_at >= ${startTs}::timestamp
-          AND created_at <= ${endTs}::timestamp
-          ${hasBranch ? sql`AND branch_id = ${branchId}` : sql``}
+          COUNT(DISTINCT o.branch_id)::int AS "activeBranches"
+        FROM orders o
+        WHERE o.tenant_id = ${tenantId}
+          AND ${dateFilter}
+          ${hasBranch ? sql`AND o.branch_id = ${branchId}` : sql``}
       `),
 
       // 3. Daily trend & periodic timeline
       db.execute(sql`
         SELECT
-          TO_CHAR(DATE(created_at), 'YYYY-MM-DD') AS period,
-          COUNT(*) FILTER (WHERE LOWER(COALESCE(status, 'completed')) NOT IN ('cancelled', 'refunded'))::int AS "orderVolume",
-          COALESCE(SUM(CASE WHEN LOWER(COALESCE(status, 'completed')) NOT IN ('cancelled', 'refunded') THEN subtotal ELSE 0 END), 0)::float AS "netSales",
-          COALESCE(SUM(CASE WHEN LOWER(COALESCE(status, 'completed')) NOT IN ('cancelled', 'refunded') THEN tax ELSE 0 END), 0)::float AS "statutoryTax",
-          COALESCE(SUM(CASE WHEN LOWER(COALESCE(status, 'completed')) NOT IN ('cancelled', 'refunded') THEN total ELSE 0 END), 0)::float AS "grossCollections"
-        FROM orders
-        WHERE tenant_id = ${tenantId}
-          AND created_at >= ${startTs}::timestamp
-          AND created_at <= ${endTs}::timestamp
-          ${hasBranch ? sql`AND branch_id = ${branchId}` : sql``}
-        GROUP BY DATE(created_at)
-        ORDER BY DATE(created_at) ASC
+          TO_CHAR((o.created_at AT TIME ZONE 'UTC' AT TIME ZONE 'Africa/Nairobi')::date, 'YYYY-MM-DD') AS period,
+          COUNT(*) FILTER (WHERE LOWER(COALESCE(o.status, 'completed')) NOT IN ('cancelled', 'refunded', 'voided'))::int AS "orderVolume",
+          COALESCE(SUM(CASE WHEN LOWER(COALESCE(o.status, 'completed')) NOT IN ('cancelled', 'refunded', 'voided') THEN o.subtotal ELSE 0 END), 0)::float AS "netSales",
+          COALESCE(SUM(CASE WHEN LOWER(COALESCE(o.status, 'completed')) NOT IN ('cancelled', 'refunded', 'voided') THEN o.tax ELSE 0 END), 0)::float AS "statutoryTax",
+          COALESCE(SUM(CASE WHEN LOWER(COALESCE(o.status, 'completed')) NOT IN ('cancelled', 'refunded', 'voided') THEN o.total ELSE 0 END), 0)::float AS "grossCollections"
+        FROM orders o
+        WHERE o.tenant_id = ${tenantId}
+          AND ${dateFilter}
+          ${hasBranch ? sql`AND o.branch_id = ${branchId}` : sql``}
+        GROUP BY (o.created_at AT TIME ZONE 'UTC' AT TIME ZONE 'Africa/Nairobi')::date
+        ORDER BY (o.created_at AT TIME ZONE 'UTC' AT TIME ZONE 'Africa/Nairobi')::date ASC
       `),
 
       // 4. Top Branches by Sales
@@ -86,9 +141,8 @@ export const getSalesOverview = async (req: AuthRequest, res: Response) => {
         FROM orders o
         LEFT JOIN branches b ON b.id = o.branch_id AND b.tenant_id = o.tenant_id
         WHERE o.tenant_id = ${tenantId}
-          AND LOWER(COALESCE(o.status, 'completed')) NOT IN ('cancelled', 'refunded')
-          AND o.created_at >= ${startTs}::timestamp
-          AND o.created_at <= ${endTs}::timestamp
+          AND LOWER(COALESCE(o.status, 'completed')) NOT IN ('cancelled', 'refunded', 'voided')
+          AND ${dateFilter}
           ${hasBranch ? sql`AND o.branch_id = ${branchId}` : sql``}
         GROUP BY b.name
         ORDER BY revenue DESC
@@ -98,16 +152,15 @@ export const getSalesOverview = async (req: AuthRequest, res: Response) => {
       // 5. Sales by Payment Method
       db.execute(sql`
         SELECT
-          UPPER(COALESCE(NULLIF(TRIM(payment_method), ''), 'CASH')) AS method,
+          UPPER(COALESCE(NULLIF(TRIM(o.payment_method), ''), 'CASH')) AS method,
           COUNT(*)::int AS count,
-          COALESCE(SUM(total), 0)::float AS total
-        FROM orders
-        WHERE tenant_id = ${tenantId}
-          AND LOWER(COALESCE(status, 'completed')) NOT IN ('cancelled', 'refunded')
-          AND created_at >= ${startTs}::timestamp
-          AND created_at <= ${endTs}::timestamp
-          ${hasBranch ? sql`AND branch_id = ${branchId}` : sql``}
-        GROUP BY UPPER(COALESCE(NULLIF(TRIM(payment_method), ''), 'CASH'))
+          COALESCE(SUM(o.total), 0)::float AS total
+        FROM orders o
+        WHERE o.tenant_id = ${tenantId}
+          AND LOWER(COALESCE(o.status, 'completed')) NOT IN ('cancelled', 'refunded', 'voided')
+          AND ${dateFilter}
+          ${hasBranch ? sql`AND o.branch_id = ${branchId}` : sql``}
+        GROUP BY UPPER(COALESCE(NULLIF(TRIM(o.payment_method), ''), 'CASH'))
         ORDER BY total DESC
       `),
 
@@ -122,9 +175,8 @@ export const getSalesOverview = async (req: AuthRequest, res: Response) => {
         LEFT JOIN products p ON p.id = oi.product_id AND p.tenant_id = o.tenant_id
         LEFT JOIN categories c ON c.id = p.category_id AND c.tenant_id = o.tenant_id
         WHERE o.tenant_id = ${tenantId}
-          AND LOWER(COALESCE(o.status, 'completed')) NOT IN ('cancelled', 'refunded')
-          AND o.created_at >= ${startTs}::timestamp
-          AND o.created_at <= ${endTs}::timestamp
+          AND LOWER(COALESCE(o.status, 'completed')) NOT IN ('cancelled', 'refunded', 'voided')
+          AND ${dateFilter}
           ${hasBranch ? sql`AND o.branch_id = ${branchId}` : sql``}
         GROUP BY COALESCE(NULLIF(TRIM(c.name), ''), 'General Merchandise')
         ORDER BY revenue DESC
@@ -142,9 +194,8 @@ export const getSalesOverview = async (req: AuthRequest, res: Response) => {
         INNER JOIN orders o ON o.id = oi.order_id
         LEFT JOIN products p ON p.id = oi.product_id AND p.tenant_id = o.tenant_id
         WHERE o.tenant_id = ${tenantId}
-          AND LOWER(COALESCE(o.status, 'completed')) NOT IN ('cancelled', 'refunded')
-          AND o.created_at >= ${startTs}::timestamp
-          AND o.created_at <= ${endTs}::timestamp
+          AND LOWER(COALESCE(o.status, 'completed')) NOT IN ('cancelled', 'refunded', 'voided')
+          AND ${dateFilter}
           ${hasBranch ? sql`AND o.branch_id = ${branchId}` : sql``}
         GROUP BY p.id, p.name, p.sku
         ORDER BY "grossRevenue" DESC
@@ -163,12 +214,15 @@ export const getSalesOverview = async (req: AuthRequest, res: Response) => {
       activeBranches: 0,
     };
 
-    const avgOrderValue = kpi.fulfilledOrders > 0 ? Number((kpi.grossSales / kpi.fulfilledOrders).toFixed(2)) : 0;
-    const avgSalesByBranch = kpi.activeBranches > 0 ? Number((kpi.grossSales / kpi.activeBranches).toFixed(2)) : 0;
+    const avgOrderValue =
+      kpi.fulfilledOrders > 0 ? Number((kpi.grossSales / kpi.fulfilledOrders).toFixed(2)) : 0;
+    const avgSalesByBranch =
+      kpi.activeBranches > 0 ? Number((kpi.grossSales / kpi.activeBranches).toFixed(2)) : 0;
 
     return res.status(200).json({
       success: true,
       data: {
+        range: { preset, startDate, endDate },
         branches: rowsOf(branchesRes),
         kpis: {
           ...kpi,
@@ -198,17 +252,15 @@ export const exportTransactions = async (req: AuthRequest, res: Response) => {
       return res.status(401).json({ success: false, message: 'Unauthorized' });
     }
 
-    const startDate = String(req.query.startDate || '').slice(0, 10);
-    const endDate = String(req.query.endDate || '').slice(0, 10);
-    const branchId = String(req.query.branchId || 'ALL');
-    const hasDates = Boolean(startDate && endDate);
-    const hasBranch = branchId !== 'ALL' && branchId.trim() !== '';
+    const { startDate, endDate } = resolveDateRange(req);
+    const branchId = String(req.query.branchId || 'ALL').trim();
+    const hasBranch = branchId !== 'ALL' && UUID_REGEX.test(branchId);
 
     const result = await db.execute(sql`
       SELECT o.order_number AS "orderNum",
-             TO_CHAR(o.created_at, 'YYYY-MM-DD HH24:MI') AS date,
+             TO_CHAR(o.created_at AT TIME ZONE 'UTC' AT TIME ZONE 'Africa/Nairobi', 'YYYY-MM-DD HH24:MI') AS date,
              COALESCE(b.name, 'Main Branch') AS branch,
-             COALESCE(NULLIF(TRIM(o.customer_name), ''), 'Walk-in Customer') AS customer,
+             COALESCE(NULLIF(TRIM(o.customer_name), ''), c.name, 'Walk-in Customer') AS customer,
              UPPER(COALESCE(o.payment_method, 'CASH')) AS method,
              UPPER(COALESCE(o.status, 'COMPLETED')) AS status,
              COALESCE(o.subtotal, 0)::float AS subtotal,
@@ -216,14 +268,26 @@ export const exportTransactions = async (req: AuthRequest, res: Response) => {
              COALESCE(o.total, 0)::float AS total
       FROM orders o
       LEFT JOIN branches b ON b.id = o.branch_id AND b.tenant_id = o.tenant_id
+      LEFT JOIN customers c ON c.id = o.customer_id AND c.tenant_id = o.tenant_id
       WHERE o.tenant_id = ${tenantId}
-        ${hasDates ? sql`AND o.created_at >= ${`${startDate} 00:00:00`}::timestamp AND o.created_at <= ${`${endDate} 23:59:59`}::timestamp` : sql``}
+        AND (o.created_at AT TIME ZONE 'UTC' AT TIME ZONE 'Africa/Nairobi')::date >= ${startDate}::date
+        AND (o.created_at AT TIME ZONE 'UTC' AT TIME ZONE 'Africa/Nairobi')::date <= ${endDate}::date
         ${hasBranch ? sql`AND o.branch_id = ${branchId}` : sql``}
       ORDER BY o.created_at DESC
     `);
 
     const rows = rowsOf(result);
-    const headers = ['Order Number', 'Date', 'Branch', 'Customer', 'Tender', 'Status', 'Net Sales (KES)', 'VAT (KES)', 'Total (KES)'];
+    const headers = [
+      'Order Number',
+      'Date',
+      'Branch',
+      'Customer',
+      'Tender',
+      'Status',
+      'Net Sales (KES)',
+      'VAT (KES)',
+      'Total (KES)',
+    ];
     const csvLines = [
       headers.join(','),
       ...rows.map((r: any) =>
@@ -244,7 +308,10 @@ export const exportTransactions = async (req: AuthRequest, res: Response) => {
     ].join('\n');
 
     res.setHeader('Content-Type', 'text/csv');
-    res.setHeader('Content-Disposition', `attachment; filename=SokoPoint-Sales-${startDate || 'all'}-to-${endDate || 'all'}.csv`);
+    res.setHeader(
+      'Content-Disposition',
+      `attachment; filename=SokoPoint-Sales-${startDate}-to-${endDate}.csv`
+    );
     return res.status(200).send(csvLines);
   } catch (error: any) {
     console.error('[REPORTS EXPORT ERROR]', error);

@@ -12,6 +12,7 @@ import {
   Store,
   Loader2,
   Tags,
+  AlertTriangle,
 } from 'lucide-react';
 import {
   ResponsiveContainer,
@@ -29,24 +30,38 @@ import {
 } from 'recharts';
 import api from '../../../lib/api';
 
-type PresetRange = 'TODAY' | 'YESTERDAY' | 'THIS_WEEK' | 'THIS_MONTH' | 'CUSTOM';
+type PresetRange =
+  | 'TODAY'
+  | 'YESTERDAY'
+  | 'THIS_WEEK'
+  | 'THIS_MONTH'
+  | 'PAST_7_DAYS'
+  | 'PAST_30_DAYS'
+  | 'CUSTOM';
 
+const SYNC_CHANNEL_NAME = 'sokopoint-pos-sync';
 const PIE_COLORS = ['#0554F4', '#10b981', '#f59e0b', '#8b5cf6', '#ef4444', '#14b8a6'];
 
-const toIsoDate = (d: Date) => d.toISOString().slice(0, 10);
+// Local calendar YYYY-MM-DD (avoids UTC off-by-one shift in EAT / UTC+3)
+const toLocalDateStr = (d: Date): string => {
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${y}-${m}-${day}`;
+};
 
 const getPresetDates = (preset: Exclude<PresetRange, 'CUSTOM'>) => {
   const now = new Date();
   const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
 
   if (preset === 'TODAY') {
-    const s = toIsoDate(today);
+    const s = toLocalDateStr(today);
     return { start: s, end: s };
   }
   if (preset === 'YESTERDAY') {
     const y = new Date(today);
     y.setDate(y.getDate() - 1);
-    const s = toIsoDate(y);
+    const s = toLocalDateStr(y);
     return { start: s, end: s };
   }
   if (preset === 'THIS_WEEK') {
@@ -54,17 +69,27 @@ const getPresetDates = (preset: Exclude<PresetRange, 'CUSTOM'>) => {
     const diff = day === 0 ? 6 : day - 1; // Monday start
     const start = new Date(today);
     start.setDate(today.getDate() - diff);
-    return { start: toIsoDate(start), end: toIsoDate(today) };
+    return { start: toLocalDateStr(start), end: toLocalDateStr(today) };
   }
-  // THIS_MONTH
-  const start = new Date(today.getFullYear(), today.getMonth(), 1);
-  return { start: toIsoDate(start), end: toIsoDate(today) };
+  if (preset === 'THIS_MONTH') {
+    const start = new Date(today.getFullYear(), today.getMonth(), 1);
+    return { start: toLocalDateStr(start), end: toLocalDateStr(today) };
+  }
+  if (preset === 'PAST_7_DAYS') {
+    const start = new Date(today);
+    start.setDate(today.getDate() - 6);
+    return { start: toLocalDateStr(start), end: toLocalDateStr(today) };
+  }
+  // PAST_30_DAYS
+  const start = new Date(today);
+  start.setDate(today.getDate() - 29);
+  return { start: toLocalDateStr(start), end: toLocalDateStr(today) };
 };
 
 export default function ReportsClient() {
-  const [preset, setPreset] = useState<PresetRange>('THIS_MONTH');
-  const [startDate, setStartDate] = useState(() => getPresetDates('THIS_MONTH').start);
-  const [endDate, setEndDate] = useState(() => getPresetDates('THIS_MONTH').end);
+  const [preset, setPreset] = useState<PresetRange>('PAST_30_DAYS');
+  const [startDate, setStartDate] = useState(() => getPresetDates('PAST_30_DAYS').start);
+  const [endDate, setEndDate] = useState(() => getPresetDates('PAST_30_DAYS').end);
   const [branchId, setBranchId] = useState('ALL');
 
   const [branches, setBranches] = useState<{ id: string; name: string }[]>([]);
@@ -88,13 +113,16 @@ export default function ReportsClient() {
 
   const [loading, setLoading] = useState(true);
   const [exporting, setExporting] = useState(false);
+  const [error, setError] = useState('');
 
   const loadOverview = useCallback(async () => {
     setLoading(true);
+    setError('');
     try {
-      const res = await api.get('/reports/sales-overview', {
-        params: { startDate, endDate, branchId },
-      });
+      const params: Record<string, string> = { startDate, endDate, branchId };
+      if (preset !== 'CUSTOM') params.preset = preset;
+
+      const res = await api.get('/reports/sales-overview', { params });
       const d = res.data?.data || {};
       setBranches(Array.isArray(d.branches) ? d.branches : []);
       if (d.kpis) setKpis(d.kpis);
@@ -103,15 +131,29 @@ export default function ReportsClient() {
       setPaymentMix(Array.isArray(d.paymentMix) ? d.paymentMix : []);
       setCategorySales(Array.isArray(d.categorySales) ? d.categorySales : []);
       setTopProducts(Array.isArray(d.topProducts) ? d.topProducts : []);
-    } catch (err) {
+    } catch (err: any) {
       console.error('Failed to load sales overview', err);
+      setError(err?.response?.data?.message || 'Failed to load sales overview from server.');
     } finally {
       setLoading(false);
     }
-  }, [startDate, endDate, branchId]);
+  }, [preset, startDate, endDate, branchId]);
 
   useEffect(() => {
-    loadOverview();
+    void loadOverview();
+  }, [loadOverview]);
+
+  // Live two-way sync: auto-refresh reports when POS creates or updates an order
+  useEffect(() => {
+    if (typeof window === 'undefined' || !('BroadcastChannel' in window)) return;
+    const channel = new BroadcastChannel(SYNC_CHANNEL_NAME);
+    channel.onmessage = (event: MessageEvent) => {
+      const msg = event.data;
+      if (msg?.type === 'ORDER_CREATED' || msg?.type === 'ORDER_UPDATED') {
+        void loadOverview();
+      }
+    };
+    return () => channel.close();
   }, [loadOverview]);
 
   const applyPreset = (next: Exclude<PresetRange, 'CUSTOM'>) => {
@@ -144,9 +186,16 @@ export default function ReportsClient() {
   const handleExportTopProducts = () => {
     const rows = [
       ['Item Name', 'SKU', 'Units Sold', 'Gross Revenue (KES)'],
-      ...topProducts.map((p) => [p.itemName, p.sku || '', p.unitsSold, Number(p.grossRevenue || 0).toFixed(2)]),
+      ...topProducts.map((p) => [
+        p.itemName,
+        p.sku || '',
+        p.unitsSold,
+        Number(p.grossRevenue || 0).toFixed(2),
+      ]),
     ];
-    const csv = rows.map((r) => r.map((v) => `"${String(v).replace(/"/g, '""')}"`).join(',')).join('\n');
+    const csv = rows
+      .map((r) => r.map((v) => `"${String(v).replace(/"/g, '""')}"`).join(','))
+      .join('\n');
     const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
@@ -156,9 +205,18 @@ export default function ReportsClient() {
     URL.revokeObjectURL(url);
   };
 
-  const maxBranchRev = useMemo(() => Math.max(...topBranches.map((b) => Number(b.revenue || 0)), 1), [topBranches]);
-  const maxCatRev = useMemo(() => Math.max(...categorySales.map((c) => Number(c.revenue || 0)), 1), [categorySales]);
-  const maxOrdersInBucket = useMemo(() => Math.max(...trend.map((t) => Number(t.orderVolume || 0)), 0), [trend]);
+  const maxBranchRev = useMemo(
+    () => Math.max(...topBranches.map((b) => Number(b.revenue || 0)), 1),
+    [topBranches]
+  );
+  const maxCatRev = useMemo(
+    () => Math.max(...categorySales.map((c) => Number(c.revenue || 0)), 1),
+    [categorySales]
+  );
+  const maxOrdersInBucket = useMemo(
+    () => Math.max(...trend.map((t) => Number(t.orderVolume || 0)), 0),
+    [trend]
+  );
 
   return (
     <div className="w-full min-h-[100dvh] bg-[#f4f7fb] px-4 sm:px-6 lg:px-8 py-6 space-y-5 font-sans">
@@ -179,6 +237,7 @@ export default function ReportsClient() {
 
         <div className="flex items-center gap-2">
           <button
+            type="button"
             onClick={handleExportCsv}
             disabled={exporting}
             className="px-4 py-2.5 bg-white hover:bg-slate-50 border border-slate-200 text-[#041F56] text-xs font-bold rounded-xl shadow-xs inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
@@ -187,7 +246,8 @@ export default function ReportsClient() {
             Export CSV
           </button>
           <button
-            onClick={loadOverview}
+            type="button"
+            onClick={() => void loadOverview()}
             className="p-2.5 bg-white hover:bg-slate-50 border border-slate-200 rounded-xl text-slate-600 cursor-pointer"
             title="Refresh"
           >
@@ -197,7 +257,7 @@ export default function ReportsClient() {
       </div>
 
       {/* Dynamic Timeframe & Branch Filter Strip */}
-      <div className="bg-white rounded-2xl border border-slate-200/70 px-4 py-3 shadow-xs flex flex-col lg:flex-row justify-between items-stretch lg:items-center gap-3">
+      <div className="bg-white rounded-2xl border border-slate-200/70 px-4 py-3 shadow-xs flex flex-col xl:flex-row justify-between items-stretch xl:items-center gap-3">
         <div className="inline-flex items-center gap-1.5 flex-wrap">
           {(
             [
@@ -205,12 +265,15 @@ export default function ReportsClient() {
               { key: 'YESTERDAY', label: 'YESTERDAY' },
               { key: 'THIS_WEEK', label: 'THIS WEEK' },
               { key: 'THIS_MONTH', label: 'THIS MONTH' },
+              { key: 'PAST_7_DAYS', label: 'PAST 7 DAYS' },
+              { key: 'PAST_30_DAYS', label: 'PAST 30 DAYS' },
             ] as const
           ).map((p) => (
             <button
+              type="button"
               key={p.key}
               onClick={() => applyPreset(p.key)}
-              className={`px-3.5 py-2 rounded-xl text-[11px] font-extrabold tracking-wide transition-all cursor-pointer ${
+              className={`px-3 py-2 rounded-xl text-[11px] font-extrabold tracking-wide transition-all cursor-pointer ${
                 preset === p.key
                   ? 'bg-[#041F56] text-white shadow-xs'
                   : 'bg-slate-50 text-slate-600 border border-slate-200 hover:bg-slate-100'
@@ -258,6 +321,12 @@ export default function ReportsClient() {
           </select>
         </div>
       </div>
+
+      {error && (
+        <div className="bg-red-50 border border-red-200 text-red-700 px-4 py-3 rounded-2xl text-xs font-bold flex items-center gap-2">
+          <AlertTriangle className="h-4 w-4 shrink-0" /> {error}
+        </div>
+      )}
 
       {loading ? (
         <div className="bg-white rounded-2xl border border-slate-200/70 p-20 text-center">
@@ -335,7 +404,6 @@ export default function ReportsClient() {
 
           {/* 2 Main Charts */}
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
-            {/* Sales Trend Area Chart */}
             <div className="bg-white rounded-2xl border border-slate-200/70 p-5 shadow-xs">
               <div className="mb-4">
                 <h2 className="text-sm font-extrabold text-[#041F56]">Sales Revenue Trend</h2>
@@ -372,7 +440,6 @@ export default function ReportsClient() {
               </div>
             </div>
 
-            {/* Order Volume Bar Chart */}
             <div className="bg-white rounded-2xl border border-slate-200/70 p-5 shadow-xs">
               <div className="flex justify-between items-start mb-4">
                 <div>
@@ -403,7 +470,6 @@ export default function ReportsClient() {
 
           {/* 3 Breakdown Cards */}
           <div className="grid grid-cols-1 lg:grid-cols-3 gap-5">
-            {/* Top Branches by Sales */}
             <div className="bg-white rounded-2xl border border-slate-200/70 p-5 shadow-xs space-y-4">
               <div className="flex justify-between items-center">
                 <div>
@@ -439,14 +505,17 @@ export default function ReportsClient() {
               )}
             </div>
 
-            {/* Sales by Payment Method */}
             <div className="bg-white rounded-2xl border border-slate-200/70 p-5 shadow-xs space-y-3">
               <div className="flex justify-between items-center">
                 <div>
                   <h2 className="text-sm font-extrabold text-[#041F56]">Sales by Payment Method</h2>
                   <p className="text-[11px] text-slate-400">Tender mix breakdown</p>
                 </div>
-                <button onClick={handleExportCsv} className="text-[11px] font-bold text-[#0554F4] hover:underline cursor-pointer">
+                <button
+                  type="button"
+                  onClick={handleExportCsv}
+                  className="text-[11px] font-bold text-[#0554F4] hover:underline cursor-pointer"
+                >
                   Export
                 </button>
               </div>
@@ -493,7 +562,6 @@ export default function ReportsClient() {
               )}
             </div>
 
-            {/* Sales by Product Category */}
             <div className="bg-white rounded-2xl border border-slate-200/70 p-5 shadow-xs space-y-4">
               <div className="flex justify-between items-center">
                 <div>
@@ -532,9 +600,12 @@ export default function ReportsClient() {
             <div className="px-6 py-4 border-b border-slate-100 flex justify-between items-center">
               <div>
                 <h2 className="text-sm font-extrabold text-[#041F56]">Top Product Sales Velocity</h2>
-                <p className="text-[11px] text-slate-400">Best-selling retail &amp; wholesale SKUs by revenue and unit count</p>
+                <p className="text-[11px] text-slate-400">
+                  Best-selling retail &amp; wholesale SKUs by revenue and unit count
+                </p>
               </div>
               <button
+                type="button"
                 onClick={handleExportTopProducts}
                 className="text-xs font-bold text-[#0554F4] hover:underline cursor-pointer"
               >
@@ -547,7 +618,9 @@ export default function ReportsClient() {
                   <tr>
                     <th className="px-6 py-3.5 text-[10px] font-bold text-[#176E84] uppercase">ITEM NAME</th>
                     <th className="px-4 py-3.5 text-[10px] font-bold text-[#176E84] uppercase text-right">UNITS SOLD</th>
-                    <th className="px-6 py-3.5 text-[10px] font-bold text-[#176E84] uppercase text-right">GROSS REVENUE (KES)</th>
+                    <th className="px-6 py-3.5 text-[10px] font-bold text-[#176E84] uppercase text-right">
+                      GROSS REVENUE (KES)
+                    </th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100">
@@ -579,7 +652,9 @@ export default function ReportsClient() {
           {/* Periodic Revenue Timeline */}
           <div className="bg-white rounded-2xl border border-slate-200/70 shadow-xs overflow-hidden">
             <div className="px-6 py-4 border-b border-slate-100">
-              <h2 className="text-xs font-extrabold text-[#041F56] uppercase tracking-wider">PERIODIC REVENUE TIMELINE</h2>
+              <h2 className="text-xs font-extrabold text-[#041F56] uppercase tracking-wider">
+                PERIODIC REVENUE TIMELINE
+              </h2>
               <p className="text-[11px] text-slate-400 mt-0.5">Detailed performance ledger over the selected period</p>
             </div>
             <div className="overflow-x-auto">
@@ -588,9 +663,15 @@ export default function ReportsClient() {
                   <tr>
                     <th className="px-6 py-3.5 text-[10px] font-bold text-[#176E84] uppercase">TIME PERIOD</th>
                     <th className="px-4 py-3.5 text-[10px] font-bold text-[#176E84] uppercase">ORDER VOLUME</th>
-                    <th className="px-4 py-3.5 text-[10px] font-bold text-[#176E84] uppercase text-right">NET SALES (EXCL. TAX)</th>
-                    <th className="px-4 py-3.5 text-[10px] font-bold text-[#176E84] uppercase text-right">STATUTORY TAX</th>
-                    <th className="px-6 py-3.5 text-[10px] font-bold text-[#176E84] uppercase text-right">TOTAL GROSS COLLECTIONS</th>
+                    <th className="px-4 py-3.5 text-[10px] font-bold text-[#176E84] uppercase text-right">
+                      NET SALES (EXCL. TAX)
+                    </th>
+                    <th className="px-4 py-3.5 text-[10px] font-bold text-[#176E84] uppercase text-right">
+                      STATUTORY TAX
+                    </th>
+                    <th className="px-6 py-3.5 text-[10px] font-bold text-[#176E84] uppercase text-right">
+                      TOTAL GROSS COLLECTIONS
+                    </th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100">
