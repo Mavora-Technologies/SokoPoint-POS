@@ -9,45 +9,156 @@ type AuthRequest = Request & {
 };
 
 const rowsOf = (result: any): any[] => (Array.isArray(result) ? result : result?.rows || []);
+const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+let transfersSchemaPromise: Promise<void> | null = null;
+
+async function ensureTransfersSchema(): Promise<void> {
+  if (!transfersSchemaPromise) {
+    transfersSchemaPromise = (async () => {
+      await db.execute(sql`
+        CREATE TABLE IF NOT EXISTS fleet_vehicles (
+          id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+          tenant_id UUID NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+          plate_number VARCHAR(40) NOT NULL,
+          make_model VARCHAR(120) NOT NULL,
+          category VARCHAR(50) NOT NULL DEFAULT 'BOX_TRUCK',
+          base_depot VARCHAR(150) NOT NULL DEFAULT 'Main Branch',
+          driver_name VARCHAR(150) NOT NULL,
+          driver_phone VARCHAR(50) NOT NULL,
+          max_payload_kg INTEGER NOT NULL DEFAULT 1500,
+          is_reefer BOOLEAN NOT NULL DEFAULT FALSE,
+          status VARCHAR(40) NOT NULL DEFAULT 'STANDBY',
+          created_at TIMESTAMP NOT NULL DEFAULT NOW(),
+          updated_at TIMESTAMP NOT NULL DEFAULT NOW()
+        )
+      `);
+
+      await db.execute(sql`
+        CREATE TABLE IF NOT EXISTS branch_transfers (
+          id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+          tenant_id UUID NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+          reference VARCHAR(60) NOT NULL,
+          source_branch VARCHAR(255) NOT NULL,
+          destination_branch VARCHAR(255) NOT NULL,
+          status VARCHAR(40) NOT NULL DEFAULT 'PENDING',
+          vehicle_id UUID,
+          vehicle_plate VARCHAR(40),
+          driver_name VARCHAR(150),
+          driver_phone VARCHAR(50),
+          total_valuation NUMERIC(12, 2) NOT NULL DEFAULT 0.00,
+          shrinkage_value NUMERIC(12, 2) NOT NULL DEFAULT 0.00,
+          requested_by VARCHAR(150),
+          remarks TEXT,
+          created_at TIMESTAMP NOT NULL DEFAULT NOW(),
+          dispatched_at TIMESTAMP,
+          received_at TIMESTAMP
+        )
+      `);
+
+      // Ensure multi-item STO columns exist if branch_transfers was created by an older migration
+      await db.execute(sql`
+        ALTER TABLE branch_transfers
+          ADD COLUMN IF NOT EXISTS vehicle_id UUID,
+          ADD COLUMN IF NOT EXISTS vehicle_plate VARCHAR(40),
+          ADD COLUMN IF NOT EXISTS driver_name VARCHAR(150),
+          ADD COLUMN IF NOT EXISTS driver_phone VARCHAR(50),
+          ADD COLUMN IF NOT EXISTS total_valuation NUMERIC(12, 2) DEFAULT 0.00,
+          ADD COLUMN IF NOT EXISTS shrinkage_value NUMERIC(12, 2) DEFAULT 0.00,
+          ADD COLUMN IF NOT EXISTS dispatched_at TIMESTAMP,
+          ADD COLUMN IF NOT EXISTS received_at TIMESTAMP
+      `);
+
+      await db.execute(sql`
+        CREATE TABLE IF NOT EXISTS branch_transfer_items (
+          id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+          tenant_id UUID NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+          transfer_id UUID NOT NULL REFERENCES branch_transfers(id) ON DELETE CASCADE,
+          product_id UUID NOT NULL REFERENCES products(id) ON DELETE RESTRICT,
+          quantity_requested INTEGER NOT NULL,
+          quantity_received INTEGER NOT NULL DEFAULT 0,
+          unit_cost NUMERIC(12, 2) NOT NULL DEFAULT 0.00,
+          line_valuation NUMERIC(12, 2) NOT NULL DEFAULT 0.00,
+          shrinkage_qty INTEGER NOT NULL DEFAULT 0,
+          shrinkage_value NUMERIC(12, 2) NOT NULL DEFAULT 0.00,
+          created_at TIMESTAMP NOT NULL DEFAULT NOW()
+        )
+      `);
+
+      await db.execute(sql`
+        CREATE TABLE IF NOT EXISTS stock_movements (
+          id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+          tenant_id UUID NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+          product_id UUID NOT NULL REFERENCES products(id) ON DELETE CASCADE,
+          reference VARCHAR(80),
+          type VARCHAR(50) NOT NULL,
+          quantity_change INTEGER NOT NULL,
+          operator_name VARCHAR(150),
+          notes TEXT,
+          created_at TIMESTAMP NOT NULL DEFAULT NOW()
+        )
+      `);
+    })().catch((err) => {
+      transfersSchemaPromise = null;
+      throw err;
+    });
+  }
+  return transfersSchemaPromise;
+}
 
 export class TransfersController {
   // GET /api/v1/inventory/transfers
   static async getAll(req: AuthRequest, res: Response) {
     try {
       const tenantId = req.auth?.tenantId || req.user?.tenantId;
-      if (!tenantId) return res.status(401).json({ success: false, message: 'Unauthorized' });
+      if (!tenantId) {
+        return res.status(401).json({ success: false, message: 'Unauthorized: missing tenant context' });
+      }
 
-      const transfersRes = await db.execute(sql`
-        SELECT t.id, t.reference, t.source_branch AS "sourceBranch",
-               t.destination_branch AS "destinationBranch", t.status,
-               t.vehicle_id AS "vehicleId", t.vehicle_plate AS "vehiclePlate",
-               t.driver_name AS "driverName", t.driver_phone AS "driverPhone",
-               t.total_valuation::float AS "totalValuation",
-               t.shrinkage_value::float AS "shrinkageValue",
-               t.requested_by AS "requestedBy", t.remarks,
-               t.created_at AS "createdAt", t.dispatched_at AS "dispatchedAt",
-               t.received_at AS "receivedAt"
-        FROM branch_transfers t
-        WHERE t.tenant_id = ${tenantId}
-        ORDER BY t.created_at DESC
-      `);
+      await ensureTransfersSchema();
+
+      const [transfersRes, itemsRes] = await Promise.all([
+        db.execute(sql`
+          SELECT t.id,
+                 t.reference,
+                 t.source_branch AS "sourceBranch",
+                 t.destination_branch AS "destinationBranch",
+                 t.status,
+                 t.vehicle_id AS "vehicleId",
+                 t.vehicle_plate AS "vehiclePlate",
+                 t.driver_name AS "driverName",
+                 t.driver_phone AS "driverPhone",
+                 COALESCE(t.total_valuation, 0)::float AS "totalValuation",
+                 COALESCE(t.shrinkage_value, 0)::float AS "shrinkageValue",
+                 t.requested_by AS "requestedBy",
+                 t.remarks,
+                 t.created_at AS "createdAt",
+                 t.dispatched_at AS "dispatchedAt",
+                 t.received_at AS "receivedAt"
+          FROM branch_transfers t
+          WHERE t.tenant_id = ${tenantId}
+          ORDER BY t.created_at DESC
+          LIMIT 250
+        `),
+        db.execute(sql`
+          SELECT i.id,
+                 i.transfer_id AS "transferId",
+                 i.product_id AS "productId",
+                 i.quantity_requested::int AS "quantityRequested",
+                 i.quantity_received::int AS "quantityReceived",
+                 COALESCE(i.unit_cost, 0)::float AS "unitCost",
+                 COALESCE(i.line_valuation, 0)::float AS "lineValuation",
+                 COALESCE(i.shrinkage_qty, 0)::int AS "shrinkageQty",
+                 COALESCE(i.shrinkage_value, 0)::float AS "shrinkageValue",
+                 p.name AS "productName",
+                 COALESCE(p.sku, 'N/A') AS "sku"
+          FROM branch_transfer_items i
+          INNER JOIN products p ON p.id = i.product_id AND p.tenant_id = i.tenant_id
+          WHERE i.tenant_id = ${tenantId}
+        `),
+      ]);
 
       const transfers = rowsOf(transfersRes);
-
-      const itemsRes = await db.execute(sql`
-        SELECT i.id, i.transfer_id AS "transferId", i.product_id AS "productId",
-               i.quantity_requested AS "quantityRequested",
-               i.quantity_received AS "quantityReceived",
-               i.unit_cost::float AS "unitCost",
-               i.line_valuation::float AS "lineValuation",
-               i.shrinkage_qty AS "shrinkageQty",
-               i.shrinkage_value::float AS "shrinkageValue",
-               p.name AS "productName", COALESCE(p.sku, 'N/A') AS "sku"
-        FROM branch_transfer_items i
-        JOIN products p ON p.id = i.product_id
-        WHERE i.tenant_id = ${tenantId}
-      `);
-
       const itemsByTransfer = new Map<string, any[]>();
       for (const item of rowsOf(itemsRes)) {
         const list = itemsByTransfer.get(item.transferId) || [];
@@ -62,7 +173,10 @@ export class TransfersController {
 
       const inTransit = enriched.filter((t: any) => t.status === 'IN_TRANSIT' || t.status === 'DISPATCHED');
       const pending = enriched.filter((t: any) => t.status === 'PENDING');
-      const inTransitValuation = inTransit.reduce((sum: number, t: any) => sum + Number(t.totalValuation || 0), 0);
+      const inTransitValuation = inTransit.reduce(
+        (sum: number, t: any) => sum + Number(t.totalValuation || 0),
+        0
+      );
 
       return res.status(200).json({
         success: true,
@@ -78,7 +192,10 @@ export class TransfersController {
       });
     } catch (error: any) {
       console.error('[TRANSFERS GET ERROR]', error);
-      return res.status(500).json({ success: false, message: error?.message || 'Failed to load stock transport orders' });
+      return res.status(500).json({
+        success: false,
+        message: error?.cause?.message || error?.message || 'Failed to load stock transport orders',
+      });
     }
   }
 
@@ -88,15 +205,27 @@ export class TransfersController {
       const tenantId = req.auth?.tenantId || req.user?.tenantId;
       if (!tenantId) return res.status(401).json({ success: false, message: 'Unauthorized' });
 
+      await ensureTransfersSchema();
+
       const { sourceBranch, destinationBranch, remarks = '', items = [] } = req.body || {};
       if (!sourceBranch || !destinationBranch || sourceBranch === destinationBranch) {
-        return res.status(400).json({ success: false, message: 'Select distinct source and destination branches.' });
+        return res
+          .status(400)
+          .json({ success: false, message: 'Select distinct source and destination branches.' });
       }
       if (!Array.isArray(items) || items.length === 0) {
-        return res.status(400).json({ success: false, message: 'Add at least one product to the transfer order.' });
+        return res
+          .status(400)
+          .json({ success: false, message: 'Add at least one product to the transfer order.' });
       }
 
-      const productIds = Array.from(new Set(items.map((i: any) => String(i.productId))));
+      const productIds = Array.from(
+        new Set(items.map((i: any) => String(i.productId || '')).filter((id) => UUID_REGEX.test(id)))
+      );
+      if (productIds.length === 0) {
+        return res.status(400).json({ success: false, message: 'Select valid products from your catalog.' });
+      }
+
       const dbProducts = await db
         .select()
         .from(products)
@@ -124,8 +253,8 @@ export class TransfersController {
             status, total_valuation, shrinkage_value, requested_by, remarks
           )
           VALUES (
-            ${tenantId}, ${ref}, ${sourceBranch}, ${destinationBranch},
-            'PENDING', ${totalValuation.toFixed(2)}, 0.00, ${operator}, ${remarks}
+            ${tenantId}, ${ref}, ${String(sourceBranch).trim()}, ${String(destinationBranch).trim()},
+            'PENDING', ${totalValuation.toFixed(2)}, 0.00, ${operator}, ${String(remarks || '').trim()}
           )
           RETURNING id, reference, status, total_valuation::float AS "totalValuation"
         `);
@@ -156,7 +285,10 @@ export class TransfersController {
       return res.status(201).json({ success: true, data: created });
     } catch (error: any) {
       console.error('[TRANSFERS CREATE ERROR]', error);
-      return res.status(400).json({ success: false, message: error?.message || 'Failed to create transfer order' });
+      return res.status(400).json({
+        success: false,
+        message: error?.cause?.message || error?.message || 'Failed to create transfer order',
+      });
     }
   }
 
@@ -166,8 +298,15 @@ export class TransfersController {
       const tenantId = req.auth?.tenantId || req.user?.tenantId;
       if (!tenantId) return res.status(401).json({ success: false, message: 'Unauthorized' });
 
-      const transferId = String(req.params.id);
-      const { vehicleId = null } = req.body || {};
+      const transferId = String(req.params.id || '').trim();
+      if (!UUID_REGEX.test(transferId)) {
+        return res.status(400).json({ success: false, message: 'Invalid transfer ID' });
+      }
+
+      await ensureTransfersSchema();
+
+      const rawVehicleId = req.body?.vehicleId ? String(req.body.vehicleId).trim() : null;
+      const vehicleId = rawVehicleId && UUID_REGEX.test(rawVehicleId) ? rawVehicleId : null;
 
       let vehiclePlate: string | null = null;
       let driverName: string | null = null;
@@ -211,7 +350,10 @@ export class TransfersController {
       return res.status(200).json({ success: true, data: updated });
     } catch (error: any) {
       console.error('[TRANSFERS DISPATCH ERROR]', error);
-      return res.status(500).json({ success: false, message: error?.message || 'Failed to dispatch consignment' });
+      return res.status(500).json({
+        success: false,
+        message: error?.cause?.message || error?.message || 'Failed to dispatch consignment',
+      });
     }
   }
 
@@ -221,7 +363,13 @@ export class TransfersController {
       const tenantId = req.auth?.tenantId || req.user?.tenantId;
       if (!tenantId) return res.status(401).json({ success: false, message: 'Unauthorized' });
 
-      const transferId = String(req.params.id);
+      const transferId = String(req.params.id || '').trim();
+      if (!UUID_REGEX.test(transferId)) {
+        return res.status(400).json({ success: false, message: 'Invalid transfer ID' });
+      }
+
+      await ensureTransfersSchema();
+
       const { items = [] } = req.body || {};
       const operator = req.auth?.email || req.user?.email || 'Admin';
 
@@ -240,7 +388,9 @@ export class TransfersController {
         WHERE transfer_id = ${transferId} AND tenant_id = ${tenantId}
       `);
       const dbItems = rowsOf(dbItemsRes);
-      const receivedMap = new Map(items.map((i: any) => [String(i.id), Math.max(0, Number(i.quantityReceived ?? 0))]));
+      const receivedMap = new Map(
+        items.map((i: any) => [String(i.id), Math.max(0, Number(i.quantityReceived ?? 0))])
+      );
 
       let totalShrinkage = 0;
 
@@ -289,7 +439,10 @@ export class TransfersController {
       return res.status(200).json({ success: true, message: 'Consignment received & stored.' });
     } catch (error: any) {
       console.error('[TRANSFERS RECEIVE ERROR]', error);
-      return res.status(500).json({ success: false, message: error?.message || 'Failed to confirm receipt' });
+      return res.status(500).json({
+        success: false,
+        message: error?.cause?.message || error?.message || 'Failed to confirm receipt',
+      });
     }
   }
 
@@ -299,21 +452,34 @@ export class TransfersController {
       const tenantId = req.auth?.tenantId || req.user?.tenantId;
       if (!tenantId) return res.status(401).json({ success: false, message: 'Unauthorized' });
 
+      await ensureTransfersSchema();
+
       const [vehiclesRes, activeRes] = await Promise.all([
         db.execute(sql`
-          SELECT id, plate_number AS "plateNumber", make_model AS "makeModel",
-                 category, base_depot AS "baseDepot", driver_name AS "driverName",
-                 driver_phone AS "driverPhone", max_payload_kg AS "maxPayloadKg",
-                 is_reefer AS "isReefer", status, created_at AS "createdAt"
+          SELECT id,
+                 plate_number AS "plateNumber",
+                 make_model AS "makeModel",
+                 category,
+                 base_depot AS "baseDepot",
+                 driver_name AS "driverName",
+                 driver_phone AS "driverPhone",
+                 max_payload_kg AS "maxPayloadKg",
+                 is_reefer AS "isReefer",
+                 status,
+                 created_at AS "createdAt"
           FROM fleet_vehicles
           WHERE tenant_id = ${tenantId}
           ORDER BY created_at DESC
         `),
         db.execute(sql`
-          SELECT id, reference, source_branch AS "sourceBranch",
+          SELECT id,
+                 reference,
+                 source_branch AS "sourceBranch",
                  destination_branch AS "destinationBranch",
-                 vehicle_plate AS "vehiclePlate", driver_name AS "driverName",
-                 driver_phone AS "driverPhone", status
+                 vehicle_plate AS "vehiclePlate",
+                 driver_name AS "driverName",
+                 driver_phone AS "driverPhone",
+                 status
           FROM branch_transfers
           WHERE tenant_id = ${tenantId} AND status IN ('IN_TRANSIT', 'DISPATCHED')
           ORDER BY dispatched_at DESC
@@ -339,7 +505,10 @@ export class TransfersController {
       });
     } catch (error: any) {
       console.error('[FLEET GET ERROR]', error);
-      return res.status(500).json({ success: false, message: error?.message || 'Failed to load fleet console' });
+      return res.status(500).json({
+        success: false,
+        message: error?.cause?.message || error?.message || 'Failed to load fleet console',
+      });
     }
   }
 
@@ -348,6 +517,8 @@ export class TransfersController {
     try {
       const tenantId = req.auth?.tenantId || req.user?.tenantId;
       if (!tenantId) return res.status(401).json({ success: false, message: 'Unauthorized' });
+
+      await ensureTransfersSchema();
 
       const {
         plateNumber,
@@ -361,7 +532,10 @@ export class TransfersController {
       } = req.body || {};
 
       if (!plateNumber || !makeModel || !driverName || !driverPhone) {
-        return res.status(400).json({ success: false, message: 'Plate number, make/model, driver name, and phone are required.' });
+        return res.status(400).json({
+          success: false,
+          message: 'Plate number, make/model, driver name, and phone are required.',
+        });
       }
 
       const insertRes = await db.execute(sql`
@@ -380,7 +554,10 @@ export class TransfersController {
       return res.status(201).json({ success: true, data: rowsOf(insertRes)[0] });
     } catch (error: any) {
       console.error('[FLEET CREATE ERROR]', error);
-      return res.status(500).json({ success: false, message: error?.message || 'Failed to register fleet vehicle' });
+      return res.status(500).json({
+        success: false,
+        message: error?.cause?.message || error?.message || 'Failed to register fleet vehicle',
+      });
     }
   }
 }

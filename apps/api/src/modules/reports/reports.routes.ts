@@ -8,5 +8,5 @@ router.use(requireAuth);
 router.get('/sales-overview', getSalesOverview);
 router.get('/export', exportTransactions);
 
-export default router;
 export const reportRoutes = router;
+export default router;
