@@ -18,7 +18,6 @@ type AuthRequest = Request & {
 
 const rowsOf = (result: any): any[] => (Array.isArray(result) ? result : result?.rows || []);
 
-// Always trust JWT-verified tenantId first for strict multi-tenant isolation
 const getTenantId = (req: AuthRequest): string | null =>
   req.auth?.tenantId || req.user?.tenantId || null;
 
@@ -31,21 +30,21 @@ export async function ensureOrganizationSchema(): Promise<void> {
         CREATE TABLE IF NOT EXISTS tenant_settings (
           id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
           tenant_id UUID NOT NULL UNIQUE REFERENCES tenants(id) ON DELETE CASCADE,
-          trading_name VARCHAR(255) NOT NULL,
-          legal_name VARCHAR(255),
-          registration_number VARCHAR(100),
+          trading_name VARCHAR(255) NOT NULL DEFAULT '',
+          legal_name VARCHAR(255) DEFAULT '',
+          registration_number VARCHAR(100) DEFAULT '',
           business_type VARCHAR(100) NOT NULL DEFAULT 'Supermarket & Retail',
-          web_slug VARCHAR(255),
-          kra_pin VARCHAR(50),
+          web_slug VARCHAR(255) DEFAULT '',
+          kra_pin VARCHAR(50) DEFAULT '',
           etims_enabled BOOLEAN NOT NULL DEFAULT TRUE,
-          logo_url TEXT,
-          corporate_email VARCHAR(255),
-          phone_contact VARCHAR(50),
-          hq_address TEXT,
+          logo_url TEXT DEFAULT '',
+          corporate_email VARCHAR(255) DEFAULT '',
+          phone_contact VARCHAR(50) DEFAULT '',
+          hq_address TEXT DEFAULT '',
           currency VARCHAR(10) NOT NULL DEFAULT 'KES',
           timezone VARCHAR(80) NOT NULL DEFAULT 'Africa/Nairobi',
           tax_rate NUMERIC(5, 2) NOT NULL DEFAULT 16.00,
-          receipt_footer TEXT,
+          receipt_footer TEXT DEFAULT '',
           low_stock_alerts BOOLEAN NOT NULL DEFAULT TRUE,
           wholesale_enabled BOOLEAN NOT NULL DEFAULT TRUE,
           subscription_plan VARCHAR(50) NOT NULL DEFAULT 'STARTER',
@@ -54,12 +53,46 @@ export async function ensureOrganizationSchema(): Promise<void> {
         )
       `);
 
+      // Ensure all expected columns exist on legacy tables
       await db.execute(sql`
         ALTER TABLE tenant_settings
-          ADD COLUMN IF NOT EXISTS registration_number VARCHAR(100),
+          ADD COLUMN IF NOT EXISTS legal_name VARCHAR(255) DEFAULT '',
+          ADD COLUMN IF NOT EXISTS registration_number VARCHAR(100) DEFAULT '',
           ADD COLUMN IF NOT EXISTS business_type VARCHAR(100) DEFAULT 'Supermarket & Retail',
-          ADD COLUMN IF NOT EXISTS hq_address TEXT,
-          ADD COLUMN IF NOT EXISTS subscription_plan VARCHAR(50) DEFAULT 'STARTER'
+          ADD COLUMN IF NOT EXISTS web_slug VARCHAR(255) DEFAULT '',
+          ADD COLUMN IF NOT EXISTS kra_pin VARCHAR(50) DEFAULT '',
+          ADD COLUMN IF NOT EXISTS etims_enabled BOOLEAN DEFAULT TRUE,
+          ADD COLUMN IF NOT EXISTS logo_url TEXT DEFAULT '',
+          ADD COLUMN IF NOT EXISTS corporate_email VARCHAR(255) DEFAULT '',
+          ADD COLUMN IF NOT EXISTS phone_contact VARCHAR(50) DEFAULT '',
+          ADD COLUMN IF NOT EXISTS hq_address TEXT DEFAULT '',
+          ADD COLUMN IF NOT EXISTS currency VARCHAR(10) DEFAULT 'KES',
+          ADD COLUMN IF NOT EXISTS timezone VARCHAR(80) DEFAULT 'Africa/Nairobi',
+          ADD COLUMN IF NOT EXISTS tax_rate NUMERIC(5, 2) DEFAULT 16.00,
+          ADD COLUMN IF NOT EXISTS receipt_footer TEXT DEFAULT '',
+          ADD COLUMN IF NOT EXISTS low_stock_alerts BOOLEAN DEFAULT TRUE,
+          ADD COLUMN IF NOT EXISTS wholesale_enabled BOOLEAN DEFAULT TRUE,
+          ADD COLUMN IF NOT EXISTS subscription_plan VARCHAR(50) DEFAULT 'STARTER',
+          ADD COLUMN IF NOT EXISTS created_at TIMESTAMP DEFAULT NOW(),
+          ADD COLUMN IF NOT EXISTS updated_at TIMESTAMP DEFAULT NOW()
+      `);
+
+      // Relax legacy NOT NULL constraints on optional fields so newly registered tenants never crash
+      await db.execute(sql`
+        ALTER TABLE tenant_settings
+          ALTER COLUMN kra_pin DROP NOT NULL,
+          ALTER COLUMN kra_pin SET DEFAULT '',
+          ALTER COLUMN legal_name DROP NOT NULL,
+          ALTER COLUMN legal_name SET DEFAULT '',
+          ALTER COLUMN web_slug DROP NOT NULL,
+          ALTER COLUMN web_slug SET DEFAULT '',
+          ALTER COLUMN logo_url DROP NOT NULL,
+          ALTER COLUMN corporate_email DROP NOT NULL,
+          ALTER COLUMN corporate_email SET DEFAULT '',
+          ALTER COLUMN phone_contact DROP NOT NULL,
+          ALTER COLUMN phone_contact SET DEFAULT '',
+          ALTER COLUMN receipt_footer DROP NOT NULL,
+          ALTER COLUMN receipt_footer SET DEFAULT ''
       `);
 
       await db.execute(sql`
@@ -106,8 +139,8 @@ const configureCloudinary = () => {
 const selectProfileSql = (tenantId: string) => sql`
   SELECT id,
          tenant_id AS "tenantId",
-         trading_name AS "tradingName",
-         COALESCE(legal_name, trading_name) AS "legalName",
+         COALESCE(trading_name, '') AS "tradingName",
+         COALESCE(NULLIF(legal_name, ''), trading_name, '') AS "legalName",
          COALESCE(registration_number, '') AS "registrationNumber",
          COALESCE(business_type, 'Supermarket & Retail') AS "businessType",
          COALESCE(web_slug, '') AS "webSlug",
@@ -188,25 +221,29 @@ export class SettingsController {
       const biz = rowsOf(bizRes)[0];
       let profile = rowsOf(settingsRes)[0];
 
-      // Dynamically bootstrap from the tenant's real registered DB records (zero hardcoded company data)
+      // Dynamically bootstrap from the tenant's real registered DB records (never passing null into string columns)
       if (!profile) {
-        const dynamicTrading = biz?.name || tenant?.name || '';
-        const dynamicLegal = biz?.legalName || biz?.name || tenant?.name || '';
-        const dynamicSlug =
+        const dynamicTrading = String(biz?.name || tenant?.name || '').trim();
+        const dynamicLegal = String(biz?.legalName || dynamicTrading).trim();
+        const dynamicSlug = String(
           tenant?.slug ||
-          dynamicTrading
-            .toLowerCase()
-            .replace(/[^a-z0-9]+/g, '-')
-            .replace(/^-|-$/g, '');
-        const dynamicEmail = biz?.email || req.auth?.email || req.user?.email || '';
-        const dynamicPhone = biz?.phone || '';
-        const dynamicAddress = biz?.address || '';
-        const dynamicIndustry = biz?.industry || 'Supermarket & Retail';
-        const dynamicCurrency = biz?.currency || 'KES';
-        const dynamicTimezone = biz?.timezone || 'Africa/Nairobi';
-        const dynamicRegNo = biz?.registrationNumber || '';
-        const dynamicKraPin = biz?.kraPin || '';
-        const dynamicLogo = biz?.logoUrl || null;
+            dynamicTrading
+              .toLowerCase()
+              .replace(/[^a-z0-9]+/g, '-')
+              .replace(/^-|-$/g, '')
+        ).trim();
+        const dynamicEmail = String(biz?.email || req.auth?.email || req.user?.email || '').trim();
+        const dynamicPhone = String(biz?.phone || '').trim();
+        const dynamicAddress = String(biz?.address || '').trim();
+        const dynamicIndustry = String(biz?.industry || 'Supermarket & Retail').trim();
+        const dynamicCurrency = String(biz?.currency || 'KES').trim();
+        const dynamicTimezone = String(biz?.timezone || 'Africa/Nairobi').trim();
+        const dynamicRegNo = String(biz?.registrationNumber || '').trim();
+        const dynamicKraPin = String(biz?.kraPin || '').trim().toUpperCase();
+        const dynamicLogo = String(biz?.logoUrl || '').trim();
+        const dynamicFooter = dynamicTrading
+          ? `Thank you for shopping with ${dynamicTrading}.`
+          : '';
 
         await db.execute(sql`
           INSERT INTO tenant_settings (
@@ -215,11 +252,10 @@ export class SettingsController {
             currency, timezone, tax_rate, receipt_footer
           )
           VALUES (
-            ${tenantId}, ${dynamicTrading}, ${dynamicLegal}, ${dynamicRegNo || null},
-            ${dynamicIndustry}, ${dynamicSlug}, ${dynamicKraPin || null}, ${dynamicLogo},
-            ${dynamicEmail || null}, ${dynamicPhone || null}, ${dynamicAddress || null},
-            ${dynamicCurrency}, ${dynamicTimezone}, 16.00,
-            ${dynamicTrading ? `Thank you for shopping with ${dynamicTrading}.` : ''}
+            ${tenantId}, ${dynamicTrading}, ${dynamicLegal}, ${dynamicRegNo},
+            ${dynamicIndustry}, ${dynamicSlug}, ${dynamicKraPin}, ${dynamicLogo},
+            ${dynamicEmail}, ${dynamicPhone}, ${dynamicAddress},
+            ${dynamicCurrency}, ${dynamicTimezone}, 16.00, ${dynamicFooter}
           )
           ON CONFLICT (tenant_id) DO NOTHING
         `);
@@ -248,7 +284,7 @@ export class SettingsController {
     }
   }
 
-  // PUT /api/v1/settings/business (Two-way sync across tenant_settings, businesses, and tenants)
+  // PUT /api/v1/settings/business
   static async updateBusinessProfile(req: AuthRequest, res: Response) {
     try {
       const tenantId = getTenantId(req);
@@ -286,7 +322,7 @@ export class SettingsController {
 
       const safeTrading = String(tradingName).trim();
       const safeLegal = String(legalName || safeTrading).trim();
-      const safeRegNo = registrationNumber ? String(registrationNumber).trim().toUpperCase() : null;
+      const safeRegNo = String(registrationNumber || '').trim().toUpperCase();
       const safeType = String(businessType || 'Supermarket & Retail').trim();
       const safeSlug = String(
         webSlug ||
@@ -298,18 +334,18 @@ export class SettingsController {
         .toLowerCase()
         .replace(/[^a-z0-9-]+/g, '-')
         .replace(/^-|-$/g, '');
-      const safePin = kraPin ? String(kraPin).trim().toUpperCase() : null;
-      const safeLogo = logoUrl && String(logoUrl).trim() ? String(logoUrl).trim() : null;
-      const safeEmail = corporateEmail ? String(corporateEmail).trim().toLowerCase() : null;
-      const safePhone = phoneContact ? String(phoneContact).trim() : null;
-      const safeAddress = hqAddress ? String(hqAddress).trim() : null;
+      const safePin = String(kraPin || '').trim().toUpperCase();
+      const safeLogo = String(logoUrl || '').trim();
+      const safeEmail = String(corporateEmail || '').trim().toLowerCase();
+      const safePhone = String(phoneContact || '').trim();
+      const safeAddress = String(hqAddress || '').trim();
       const safeCurrency = String(currency || 'KES').trim().toUpperCase();
       const safeTimezone = String(timezone || 'Africa/Nairobi').trim();
       const parsedTax = Number(taxRate);
       const safeTax = Number.isFinite(parsedTax)
         ? Math.min(50, Math.max(0, parsedTax)).toFixed(2)
         : '16.00';
-      const safeFooter = receiptFooter !== undefined ? String(receiptFooter).trim() : null;
+      const safeFooter = String(receiptFooter || '').trim();
 
       await db.transaction(async (tx) => {
         await tx.execute(sql`
@@ -350,25 +386,23 @@ export class SettingsController {
             updated_at = NOW()
         `);
 
-        // Sync businesses table for the active tenant
         await tx.execute(sql`
           UPDATE businesses
           SET name = ${safeTrading},
               legal_name = ${safeLegal},
-              registration_number = ${safeRegNo},
+              registration_number = ${safeRegNo || null},
               industry = ${safeType},
-              kra_pin = ${safePin},
-              email = ${safeEmail},
-              phone = ${safePhone},
-              address = ${safeAddress},
-              logo_url = ${safeLogo},
+              kra_pin = ${safePin || null},
+              email = ${safeEmail || null},
+              phone = ${safePhone || null},
+              address = ${safeAddress || null},
+              logo_url = ${safeLogo || null},
               currency = ${safeCurrency},
               timezone = ${safeTimezone},
               updated_at = NOW()
           WHERE tenant_id = ${tenantId}
         `);
 
-        // Keep tenant trading name in sync (only update slug if not already taken by another tenant)
         await tx.execute(sql`
           UPDATE tenants
           SET name = ${safeTrading},
@@ -406,7 +440,7 @@ export class SettingsController {
     }
   }
 
-  // POST /api/v1/settings/business/logo (Multipart upload to Cloudinary -> persisted to tenant_settings & businesses)
+  // POST /api/v1/settings/business/logo
   static async uploadBusinessLogo(req: AuthRequest, res: Response) {
     try {
       const tenantId = getTenantId(req);
@@ -443,7 +477,6 @@ export class SettingsController {
         });
         uploadedUrl = result.secure_url;
       } else {
-        // Safe local fallback if Cloudinary credentials are not set in local dev
         uploadedUrl = `data:${file.mimetype};base64,${file.buffer.toString('base64')}`;
       }
 
@@ -454,8 +487,18 @@ export class SettingsController {
         const tRow = rowsOf(tenantRes)[0];
 
         await tx.execute(sql`
-          INSERT INTO tenant_settings (tenant_id, trading_name, legal_name, web_slug, logo_url, updated_at)
-          VALUES (${tenantId}, ${tRow?.name || 'Business'}, ${tRow?.name || 'Business'}, ${tRow?.slug || ''}, ${uploadedUrl}, NOW())
+          INSERT INTO tenant_settings (
+            tenant_id, trading_name, legal_name, web_slug, kra_pin, logo_url, updated_at
+          )
+          VALUES (
+            ${tenantId},
+            ${tRow?.name || 'Business'},
+            ${tRow?.name || 'Business'},
+            ${tRow?.slug || ''},
+            '',
+            ${uploadedUrl},
+            NOW()
+          )
           ON CONFLICT (tenant_id)
           DO UPDATE SET logo_url = EXCLUDED.logo_url, updated_at = NOW()
         `);
@@ -496,7 +539,7 @@ export class SettingsController {
 
       await db.transaction(async (tx) => {
         await tx.execute(sql`
-          UPDATE tenant_settings SET logo_url = NULL, updated_at = NOW() WHERE tenant_id = ${tenantId}
+          UPDATE tenant_settings SET logo_url = '', updated_at = NOW() WHERE tenant_id = ${tenantId}
         `);
         await tx.execute(sql`
           UPDATE businesses SET logo_url = NULL, updated_at = NOW() WHERE tenant_id = ${tenantId}

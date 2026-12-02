@@ -119,15 +119,14 @@ export class AuthController {
           })
           .returning();
 
-        // Dynamically initialize Business & Legal Entity profile for the newly registered tenant
         await tx.execute(sql`
           INSERT INTO tenant_settings (
-            tenant_id, trading_name, legal_name, business_type, web_slug,
-            corporate_email, currency, timezone, tax_rate, receipt_footer, subscription_plan
+            tenant_id, trading_name, legal_name, business_type, web_slug, kra_pin,
+            corporate_email, phone_contact, currency, timezone, tax_rate, receipt_footer, subscription_plan
           )
           VALUES (
             ${newTenant.id}, ${trimmedBusiness}, ${trimmedBusiness}, 'Supermarket & Retail',
-            ${slug}, ${resolvedEmail}, 'KES', 'Africa/Nairobi', 16.00,
+            ${slug}, '', ${resolvedEmail}, '', 'KES', 'Africa/Nairobi', 16.00,
             ${`Thank you for shopping with ${trimmedBusiness}.`}, 'STARTER'
           )
           ON CONFLICT (tenant_id) DO NOTHING
@@ -325,7 +324,6 @@ export class AuthController {
         });
       }
 
-      // Standard login flow
       const userRecords = await db
         .select()
         .from(users)
@@ -427,7 +425,7 @@ export class AuthController {
     return res.status(200).json({ success: true, message: 'Logged out successfully' });
   }
 
-  // GET /api/v1/auth/me (Hydrates live tenant branding, logo, currency, and tax config)
+  // GET /api/v1/auth/me
   static async me(req: Request, res: Response) {
     try {
       const authUser = (req as any).auth || (req as any).user;
