@@ -25,10 +25,43 @@ export const businesses = pgTable('businesses', {
   name: varchar('name', { length: 255 }).notNull(),
   legalName: varchar('legal_name', { length: 255 }),
   registrationNumber: varchar('registration_number', { length: 100 }),
+  kraPin: varchar('kra_pin', { length: 50 }),
+  email: varchar('email', { length: 255 }),
+  phone: varchar('phone', { length: 50 }),
+  address: text('address'),
+  logoUrl: text('logo_url'),
   industry: varchar('industry', { length: 100 }),
   country: varchar('country', { length: 50 }).default('Kenya').notNull(),
   currency: varchar('currency', { length: 10 }).default('KES').notNull(),
   timezone: varchar('timezone', { length: 50 }).default('Africa/Nairobi').notNull(),
+  createdAt: timestamp('created_at').defaultNow().notNull(),
+  updatedAt: timestamp('updated_at').defaultNow().notNull(),
+});
+
+export const tenantSettings = pgTable('tenant_settings', {
+  id: uuid('id').primaryKey().defaultRandom(),
+  tenantId: uuid('tenant_id')
+    .references(() => tenants.id, { onDelete: 'cascade' })
+    .notNull()
+    .unique(),
+  tradingName: varchar('trading_name', { length: 255 }).notNull(),
+  legalName: varchar('legal_name', { length: 255 }),
+  registrationNumber: varchar('registration_number', { length: 100 }),
+  businessType: varchar('business_type', { length: 100 }).default('Supermarket & Retail').notNull(),
+  webSlug: varchar('web_slug', { length: 255 }),
+  kraPin: varchar('kra_pin', { length: 50 }),
+  etimsEnabled: boolean('etims_enabled').default(true).notNull(),
+  logoUrl: text('logo_url'),
+  corporateEmail: varchar('corporate_email', { length: 255 }),
+  phoneContact: varchar('phone_contact', { length: 50 }),
+  hqAddress: text('hq_address'),
+  currency: varchar('currency', { length: 10 }).default('KES').notNull(),
+  timezone: varchar('timezone', { length: 80 }).default('Africa/Nairobi').notNull(),
+  taxRate: decimal('tax_rate', { precision: 5, scale: 2 }).default('16.00').notNull(),
+  receiptFooter: text('receipt_footer'),
+  lowStockAlerts: boolean('low_stock_alerts').default(true).notNull(),
+  wholesaleEnabled: boolean('wholesale_enabled').default(true).notNull(),
+  subscriptionPlan: varchar('subscription_plan', { length: 50 }).default('STARTER').notNull(),
   createdAt: timestamp('created_at').defaultNow().notNull(),
   updatedAt: timestamp('updated_at').defaultNow().notNull(),
 });
@@ -38,8 +71,12 @@ export const branches = pgTable('branches', {
   tenantId: uuid('tenant_id').references(() => tenants.id, { onDelete: 'cascade' }).notNull(),
   businessId: uuid('business_id').references(() => businesses.id, { onDelete: 'cascade' }).notNull(),
   name: varchar('name', { length: 255 }).notNull(),
+  branchCode: varchar('branch_code', { length: 50 }),
   location: text('location'),
   phone: varchar('phone', { length: 50 }),
+  email: varchar('email', { length: 255 }),
+  etimsBhfId: varchar('etims_bhf_id', { length: 20 }).default('00'),
+  isHeadquarters: boolean('is_headquarters').default(false).notNull(),
   isActive: boolean('is_active').default(true).notNull(),
   createdAt: timestamp('created_at').defaultNow().notNull(),
 });
@@ -108,7 +145,7 @@ export const orders = pgTable('orders', {
   tenantId: uuid('tenant_id').references(() => tenants.id, { onDelete: 'cascade' }).notNull(),
   branchId: uuid('branch_id').references(() => branches.id, { onDelete: 'cascade' }).notNull(),
   customerId: uuid('customer_id').references(() => customers.id, { onDelete: 'set null' }),
-  userId: uuid('user_id').references(() => users.id, { onDelete: 'set null' }), // Cashier
+  userId: uuid('user_id').references(() => users.id, { onDelete: 'set null' }),
   orderNumber: varchar('order_number', { length: 50 }).notNull().unique(),
   customerName: varchar('customer_name', { length: 255 }),
   customerPin: varchar('customer_pin', { length: 40 }),
@@ -141,12 +178,10 @@ export const shifts = pgTable('shifts', {
   tenantId: uuid('tenant_id').references(() => tenants.id, { onDelete: 'cascade' }).notNull(),
   branchId: uuid('branch_id').references(() => branches.id, { onDelete: 'cascade' }).notNull(),
   userId: uuid('user_id').references(() => users.id, { onDelete: 'cascade' }).notNull(),
-  // Preserved legacy shift columns (zero data loss)
   openingBalance: decimal('opening_balance', { precision: 12, scale: 2 }).default('0.00'),
   closingBalance: decimal('closing_balance', { precision: 12, scale: 2 }),
   openedAt: timestamp('opened_at').defaultNow(),
   closedAt: timestamp('closed_at'),
-  // New shift planner columns with safe defaults for existing rows
   title: varchar('title', { length: 150 }).default('Standard Shift').notNull(),
   date: varchar('date', { length: 20 }).default('2026-01-01').notNull(),
   startTime: varchar('start_time', { length: 20 }).default('08:00').notNull(),

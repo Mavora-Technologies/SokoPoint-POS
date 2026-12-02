@@ -5,11 +5,13 @@ import { eq, sql } from 'drizzle-orm';
 import bcrypt from 'bcrypt';
 import jwt from 'jsonwebtoken';
 import { z } from 'zod';
+import { ensureOrganizationSchema } from '../settings/settings.controller';
 
 const getJwtSecret = (): string =>
   (process.env.AUTH_SECRET || 'super_secret_auth_key_vora_pos_2026').trim();
 
 const IS_PRODUCTION = process.env.NODE_ENV === 'production';
+const rowsOf = (result: any): any[] => (Array.isArray(result) ? result : result?.rows || []);
 
 const loginSchema = z.object({
   email: z.string().email('Invalid email format'),
@@ -47,6 +49,8 @@ export class AuthController {
         });
       }
 
+      await ensureOrganizationSchema();
+
       const { email, password, businessName, firstName, lastName } = validation.data;
       const resolvedEmail = email.toLowerCase().trim();
       const trimmedBusiness = businessName.trim();
@@ -71,7 +75,7 @@ export class AuthController {
           .toLowerCase()
           .replace(/[^a-z0-9]+/g, '-')
           .replace(/^-|-$/g, '');
-        const slug = `${slugBase || 'tenant'}-${Date.now()}`;
+        const slug = `${slugBase || 'tenant'}-${Date.now().toString().slice(-5)}`;
 
         const [newTenant] = await tx
           .insert(tenants)
@@ -87,6 +91,7 @@ export class AuthController {
             tenantId: newTenant.id,
             name: trimmedBusiness,
             legalName: trimmedBusiness,
+            email: resolvedEmail,
           })
           .returning();
 
@@ -96,7 +101,9 @@ export class AuthController {
             tenantId: newTenant.id,
             businessId: newBusiness.id,
             name: 'Main Branch',
-            location: 'HQ',
+            branchCode: 'HQ-01',
+            location: 'Headquarters',
+            isHeadquarters: true,
           })
           .returning();
 
@@ -111,6 +118,20 @@ export class AuthController {
             lastName: lastName.trim(),
           })
           .returning();
+
+        // Dynamically initialize Business & Legal Entity profile for the newly registered tenant
+        await tx.execute(sql`
+          INSERT INTO tenant_settings (
+            tenant_id, trading_name, legal_name, business_type, web_slug,
+            corporate_email, currency, timezone, tax_rate, receipt_footer, subscription_plan
+          )
+          VALUES (
+            ${newTenant.id}, ${trimmedBusiness}, ${trimmedBusiness}, 'Supermarket & Retail',
+            ${slug}, ${resolvedEmail}, 'KES', 'Africa/Nairobi', 16.00,
+            ${`Thank you for shopping with ${trimmedBusiness}.`}, 'STARTER'
+          )
+          ON CONFLICT (tenant_id) DO NOTHING
+        `);
 
         return { user: newUser, business: newBusiness, branch: newBranch };
       });
@@ -143,6 +164,8 @@ export class AuthController {
             name: `${result.user.firstName} ${result.user.lastName}`.trim(),
             businessName: result.business.name,
             branchName: result.branch.name,
+            logoUrl: '',
+            currency: 'KES',
             role: userRole,
             tenantId: result.user.tenantId,
             branchId: result.user.branchId,
@@ -170,10 +193,11 @@ export class AuthController {
         });
       }
 
+      await ensureOrganizationSchema();
+
       const { email, password } = validation.data;
       const resolvedEmail = email.toLowerCase().trim();
 
-      // Guaranteed admin auto-provisioning for bootstrap login
       if (resolvedEmail === 'admin@mavora.ac.ke' && password === 'password123') {
         const tenantRes = await db.select().from(tenants).limit(1);
         let tenantId = tenantRes.length > 0 ? tenantRes[0].id : null;
@@ -199,6 +223,7 @@ export class AuthController {
               tenantId,
               name: 'Mavora Technologies',
               legalName: 'Mavora Technologies Ltd',
+              email: resolvedEmail,
             })
             .returning();
           businessId = newB.id;
@@ -219,7 +244,9 @@ export class AuthController {
               tenantId,
               businessId,
               name: 'Main Branch',
+              branchCode: 'HQ-01',
               location: 'HQ',
+              isHeadquarters: true,
             })
             .returning();
           branchId = newBranch.id;
@@ -253,6 +280,15 @@ export class AuthController {
           await db.update(users).set({ passwordHash }).where(eq(users.id, user.id));
         }
 
+        const settingsRes = await db.execute(sql`
+          SELECT trading_name AS "tradingName", COALESCE(logo_url, '') AS "logoUrl", COALESCE(currency, 'KES') AS currency
+          FROM tenant_settings
+          WHERE tenant_id = ${user.tenantId}
+          LIMIT 1
+        `);
+        const settingsRow = rowsOf(settingsRes)[0];
+        const resolvedBusinessName = settingsRow?.tradingName || businessName;
+
         const token = jwt.sign(
           {
             userId: user.id,
@@ -260,7 +296,7 @@ export class AuthController {
             branchId: user.branchId,
             email: user.email,
             role: 'ADMIN',
-            businessName,
+            businessName: resolvedBusinessName,
           },
           getJwtSecret(),
           { expiresIn: '7d' }
@@ -277,8 +313,10 @@ export class AuthController {
               id: user.id,
               email: user.email,
               name: `${user.firstName || 'Admin'} ${user.lastName || 'User'}`.trim(),
-              businessName,
+              businessName: resolvedBusinessName,
               branchName,
+              logoUrl: settingsRow?.logoUrl || '',
+              currency: settingsRow?.currency || 'KES',
               role: 'ADMIN',
               tenantId: user.tenantId,
               branchId: user.branchId,
@@ -299,7 +337,6 @@ export class AuthController {
       }
 
       const user = userRecords[0];
-
       if ((user as any).isActive === false) {
         return res.status(403).json({
           success: false,
@@ -316,14 +353,23 @@ export class AuthController {
         return res.status(401).json({ success: false, message: 'Invalid email or password' });
       }
 
-      const [businessRecords, branchRecords] = await Promise.all([
+      const [businessRecords, branchRecords, settingsRes] = await Promise.all([
         db.select().from(businesses).where(eq(businesses.tenantId, user.tenantId)).limit(1),
         user.branchId
           ? db.select().from(branches).where(eq(branches.id, user.branchId)).limit(1)
           : Promise.resolve([]),
+        db.execute(sql`
+          SELECT trading_name AS "tradingName", COALESCE(logo_url, '') AS "logoUrl", COALESCE(currency, 'KES') AS currency
+          FROM tenant_settings
+          WHERE tenant_id = ${user.tenantId}
+          LIMIT 1
+        `),
       ]);
 
-      const businessName = businessRecords.length > 0 ? businessRecords[0].name : 'SokoPoint POS';
+      const settingsRow = rowsOf(settingsRes)[0];
+      const businessName =
+        settingsRow?.tradingName ||
+        (businessRecords.length > 0 ? businessRecords[0].name : 'SokoPoint POS');
       const branchName = branchRecords.length > 0 ? branchRecords[0].name : 'Main Branch';
       const userRole = (user as any).role || 'ADMIN';
 
@@ -353,6 +399,8 @@ export class AuthController {
             name: `${user.firstName || ''} ${user.lastName || ''}`.trim() || 'Admin User',
             businessName,
             branchName,
+            logoUrl: settingsRow?.logoUrl || '',
+            currency: settingsRow?.currency || businessRecords[0]?.currency || 'KES',
             role: userRole,
             tenantId: user.tenantId,
             branchId: user.branchId,
@@ -379,13 +427,15 @@ export class AuthController {
     return res.status(200).json({ success: true, message: 'Logged out successfully' });
   }
 
-  // GET /api/v1/auth/me
+  // GET /api/v1/auth/me (Hydrates live tenant branding, logo, currency, and tax config)
   static async me(req: Request, res: Response) {
     try {
       const authUser = (req as any).auth || (req as any).user;
       if (!authUser?.userId || !authUser?.tenantId) {
         return res.status(401).json({ success: false, message: 'Unauthorized' });
       }
+
+      await ensureOrganizationSchema();
 
       const userRecs = await db
         .select()
@@ -394,16 +444,33 @@ export class AuthController {
         .limit(1);
 
       if (userRecs.length === 0 || userRecs[0].tenantId !== authUser.tenantId) {
-        return res.status(404).json({ success: false, message: 'User not found in tenant context' });
+        return res
+          .status(404)
+          .json({ success: false, message: 'User not found in tenant context' });
       }
 
       const user = userRecs[0];
-      const [bizRes, branchRes] = await Promise.all([
+      const [bizRes, branchRes, settingsRes] = await Promise.all([
         db.select().from(businesses).where(eq(businesses.tenantId, user.tenantId)).limit(1),
         user.branchId
           ? db.select().from(branches).where(eq(branches.id, user.branchId)).limit(1)
           : Promise.resolve([]),
+        db.execute(sql`
+          SELECT trading_name AS "tradingName",
+                 legal_name AS "legalName",
+                 COALESCE(logo_url, '') AS "logoUrl",
+                 COALESCE(kra_pin, '') AS "kraPin",
+                 COALESCE(currency, 'KES') AS currency,
+                 COALESCE(timezone, 'Africa/Nairobi') AS timezone,
+                 COALESCE(tax_rate, 16)::float AS "taxRate",
+                 COALESCE(receipt_footer, '') AS "receiptFooter"
+          FROM tenant_settings
+          WHERE tenant_id = ${user.tenantId}
+          LIMIT 1
+        `),
       ]);
+
+      const settingsRow = rowsOf(settingsRes)[0];
 
       return res.status(200).json({
         success: true,
@@ -416,14 +483,23 @@ export class AuthController {
           role: (user as any).role || authUser.role || 'ADMIN',
           tenantId: user.tenantId,
           branchId: user.branchId,
-          businessName: bizRes.length > 0 ? bizRes[0].name : 'SokoPoint POS',
+          businessName: settingsRow?.tradingName || bizRes[0]?.name || 'SokoPoint POS',
+          legalName: settingsRow?.legalName || bizRes[0]?.legalName || '',
+          logoUrl: settingsRow?.logoUrl || (bizRes[0] as any)?.logoUrl || '',
+          kraPin: settingsRow?.kraPin || '',
           branchName: branchRes.length > 0 ? branchRes[0].name : 'Main Branch',
-          currency: (bizRes[0] as any)?.currency || 'KES',
+          currency: settingsRow?.currency || bizRes[0]?.currency || 'KES',
+          timezone: settingsRow?.timezone || bizRes[0]?.timezone || 'Africa/Nairobi',
+          taxRate: settingsRow?.taxRate ?? 16,
+          receiptFooter: settingsRow?.receiptFooter || '',
         },
       });
     } catch (error: any) {
       console.error('[AUTH-ME] Server Error:', error);
-      return res.status(500).json({ success: false, message: error?.message || 'Failed to load profile' });
+      return res.status(500).json({
+        success: false,
+        message: error?.message || 'Failed to load profile',
+      });
     }
   }
 }

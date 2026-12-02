@@ -19,7 +19,6 @@ import {
   Bot,
   Sparkles,
   BrainCircuit,
-  Inbox,
   Store,
   X,
   ChevronLeft,
@@ -36,9 +35,7 @@ import {
   Activity,
   FileText,
   FileSpreadsheet,
-  Banknote,
   Landmark,
-  Calculator,
   RefreshCcw,
   DownloadCloud,
   Tag,
@@ -54,7 +51,11 @@ import {
   Clock,
   SlidersHorizontal,
   HandCoins,
+  Building2,
 } from 'lucide-react';
+import api from '@/lib/api';
+
+const SYNC_CHANNEL_NAME = 'sokopoint-pos-sync';
 
 interface SidebarProps {
   isSidebarOpen: boolean;
@@ -64,6 +65,7 @@ interface SidebarProps {
   userRole?: string;
   businessName?: string;
   branchName?: string;
+  logoUrl?: string;
 }
 
 interface SubNavItem {
@@ -259,11 +261,6 @@ const SIDEBAR_SEGMENTS: SidebarSegment[] = [
           { name: 'Cashier Performance Metrics', href: '/dashboard/staff/performance' },
         ],
       },
-      {
-        name: 'Branches & Warehouses',
-        href: '/dashboard/settings/branches',
-        allowedRoles: ['BUSINESS_OWNER', 'BUSINESS_ADMIN', 'ADMIN'],
-      },
       { name: 'Notifications', href: '/dashboard/notifications' },
       {
         name: 'Audit Log & Security',
@@ -272,8 +269,12 @@ const SIDEBAR_SEGMENTS: SidebarSegment[] = [
       },
       {
         name: 'Organization & Settings',
-        href: '/dashboard/settings',
         allowedRoles: ['BUSINESS_OWNER', 'BUSINESS_ADMIN', 'ADMIN'],
+        subItems: [
+          { name: 'Business & Legal Entity', href: '/dashboard/settings/business' },
+          { name: 'Branches & Warehouses', href: '/dashboard/settings/branches' },
+          { name: 'Store & POS Preferences', href: '/dashboard/settings' },
+        ],
       },
     ],
   },
@@ -285,14 +286,66 @@ export default function Sidebar({
   pathname,
   logout,
   userRole = 'CASHIER',
-  businessName = 'SokoPoint-POS',
-  branchName = 'Enterprise Retail',
+  businessName = '',
+  branchName = '',
+  logoUrl = '',
 }: SidebarProps) {
   const [isCollapsed, setIsCollapsed] = useState(false);
   const [openModules, setOpenModules] = useState<Record<string, boolean>>({});
   const [openGroups, setOpenGroups] = useState<Record<string, boolean>>({
     'Procurement & Vendors': true,
   });
+
+  // Live synced tenant brand identity
+  const [liveBusinessName, setLiveBusinessName] = useState(businessName);
+  const [liveBranchName, setLiveBranchName] = useState(branchName);
+  const [liveLogoUrl, setLiveLogoUrl] = useState(logoUrl);
+
+  useEffect(() => {
+    if (businessName) setLiveBusinessName(businessName);
+    if (branchName) setLiveBranchName(branchName);
+    if (logoUrl) setLiveLogoUrl(logoUrl);
+  }, [businessName, branchName, logoUrl]);
+
+  // Hydrate tenant identity from /auth/me and listen for real-time Business Entity updates
+  useEffect(() => {
+    let mounted = true;
+    const syncIdentity = async () => {
+      try {
+        const res = await api.get('/auth/me');
+        const profile = res.data?.data || res.data;
+        if (!mounted || !profile) return;
+        if (profile.businessName) setLiveBusinessName(profile.businessName);
+        if (profile.branchName) setLiveBranchName(profile.branchName);
+        setLiveLogoUrl(profile.logoUrl || '');
+      } catch {
+        // Fallback silently to props
+      }
+    };
+
+    void syncIdentity();
+
+    let channel: BroadcastChannel | null = null;
+    if (typeof window !== 'undefined' && 'BroadcastChannel' in window) {
+      channel = new BroadcastChannel(SYNC_CHANNEL_NAME);
+      channel.onmessage = (event: MessageEvent) => {
+        const msg = event.data;
+        const activeTenant = localStorage.getItem('tenantId') || '';
+        if (msg?.type === 'BUSINESS_UPDATED' && (!activeTenant || msg.tenantId === activeTenant)) {
+          if (msg.businessName) setLiveBusinessName(msg.businessName);
+          if (msg.logoUrl !== undefined) setLiveLogoUrl(msg.logoUrl || '');
+        }
+        if (msg?.type === 'BRANCHES_UPDATED') {
+          void syncIdentity();
+        }
+      };
+    }
+
+    return () => {
+      mounted = false;
+      channel?.close();
+    };
+  }, []);
 
   const toggleModule = (moduleName: string) => {
     if (isCollapsed) setIsCollapsed(false);
@@ -325,8 +378,6 @@ export default function Sidebar({
         return <BrainCircuit className="w-5 h-5 shrink-0" />;
       case 'Staff & Shift Management':
         return <UserCheck className="w-5 h-5 shrink-0" />;
-      case 'Branches & Warehouses':
-        return <Store className="w-5 h-5 shrink-0" />;
       case 'Notifications':
         return <Bell className="w-5 h-5 shrink-0" />;
       case 'Audit Log & Security':
@@ -340,7 +391,6 @@ export default function Sidebar({
 
   const getSubIcon = (name: string) => {
     switch (name) {
-      // Sales & Wholesale
       case 'Sales Ledger':
         return <CreditCard className="w-4 h-4 shrink-0" />;
       case 'Retail & POS Orders':
@@ -351,16 +401,12 @@ export default function Sidebar({
         return <FileText className="w-4 h-4 shrink-0" />;
       case 'Returns & Refunds':
         return <RefreshCcw className="w-4 h-4 shrink-0" />;
-
-      // Customers & Credit
       case 'Customer Directory':
         return <Users className="w-4 h-4 shrink-0" />;
       case 'Credit Accounts & Tabs':
         return <Scale className="w-4 h-4 shrink-0" />;
       case 'Loyalty & Rewards':
         return <Award className="w-4 h-4 shrink-0" />;
-
-      // Product Catalogue
       case 'Products & SKUs':
         return <Boxes className="w-4 h-4 shrink-0" />;
       case 'Categories & Brands':
@@ -369,8 +415,6 @@ export default function Sidebar({
         return <Barcode className="w-4 h-4 shrink-0" />;
       case 'Price Lists & Promotions':
         return <Tag className="w-4 h-4 shrink-0" />;
-
-      // Inventory, Warehouses & Procurement
       case 'Inventory Central':
         return <Boxes className="w-4 h-4 shrink-0" />;
       case 'Stock Movements & Bin Cards':
@@ -395,8 +439,6 @@ export default function Sidebar({
         return <Receipt className="w-4 h-4 shrink-0" />;
       case 'Vendor Returns':
         return <RefreshCcw className="w-4 h-4 shrink-0" />;
-
-      // Treasury & Payments
       case 'Tender Settlement':
         return <CreditCard className="w-4 h-4 shrink-0" />;
       case 'M-Pesa Express':
@@ -421,8 +463,6 @@ export default function Sidebar({
         return <FileText className="w-4 h-4 shrink-0" />;
       case 'General Journal':
         return <SlidersHorizontal className="w-4 h-4 shrink-0" />;
-
-      // Analytics & BI
       case 'Analytics Control Tower':
         return <BarChart4 className="w-4 h-4 shrink-0" />;
       case 'Sales & Revenue Reports':
@@ -433,16 +473,12 @@ export default function Sidebar({
         return <Boxes className="w-4 h-4 shrink-0" />;
       case 'Report Exports':
         return <DownloadCloud className="w-4 h-4 shrink-0" />;
-
-      // AI Copilot
       case 'AI Business Copilot':
         return <Sparkles className="w-4 h-4 shrink-0" />;
       case 'Demand & Reorder Forecast':
         return <TrendingUp className="w-4 h-4 shrink-0" />;
       case 'Slow-Mover & Anomaly Alerts':
         return <Bot className="w-4 h-4 shrink-0" />;
-
-      // Staff & Shift Management
       case 'Employee Directory & Roster':
         return <Users className="w-4 h-4 shrink-0" />;
       case 'Role-Based Access Control':
@@ -457,22 +493,32 @@ export default function Sidebar({
         return <Wallet className="w-4 h-4 shrink-0" />;
       case 'Cashier Performance Metrics':
         return <BarChart4 className="w-4 h-4 shrink-0" />;
-
+      case 'Business & Legal Entity':
+        return <Building2 className="w-4 h-4 shrink-0" />;
+      case 'Branches & Warehouses':
+        return <Store className="w-4 h-4 shrink-0" />;
+      case 'Store & POS Preferences':
+        return <SlidersHorizontal className="w-4 h-4 shrink-0" />;
       default:
         return <ChevronRight className="w-4 h-4 shrink-0" />;
     }
   };
 
-  const isHrefActive = (href: string) =>
-    pathname === href || (href !== '/dashboard' && !!pathname?.startsWith(`${href}/`));
+  const isHrefActive = (href: string) => {
+    if (href === '/dashboard' || href === '/dashboard/settings') {
+      return pathname === href;
+    }
+    return pathname === href || !!pathname?.startsWith(`${href}/`);
+  };
 
-  // Auto-open the parent module and nested sub-group matching the active route
   useEffect(() => {
     if (!pathname) return;
     SIDEBAR_SEGMENTS.forEach((segment) => {
       segment.modules.forEach((mod) => {
         const matchesSub = mod.subItems?.some((sub) => isHrefActive(sub.href));
-        const matchesGroup = mod.subGroups?.some((grp) => grp.items.some((it) => isHrefActive(it.href)));
+        const matchesGroup = mod.subGroups?.some((grp) =>
+          grp.items.some((it) => isHrefActive(it.href))
+        );
         if (matchesSub || matchesGroup) {
           setOpenModules((prev) => ({ ...prev, [mod.name]: true }));
         }
@@ -485,7 +531,6 @@ export default function Sidebar({
     });
   }, [pathname]);
 
-  // Multi-tenant RBAC visibility filter (backend still enforces true authorization)
   const normalizedRole = (userRole || 'CASHIER').toUpperCase();
   const isFullAccess = ['BUSINESS_OWNER', 'BUSINESS_ADMIN', 'ADMIN'].includes(normalizedRole);
 
@@ -513,17 +558,17 @@ export default function Sidebar({
           lg:static lg:translate-x-0 ${isSidebarOpen ? 'translate-x-0' : '-translate-x-full'}
         `}
       >
-        {/* Header & Collapse Toggle */}
+        {/* Dynamic Tenant Brand Header */}
         <div
-          className={`p-4 border-b border-[#176E84]/30 flex items-center gap-3 shrink-0 ${
+          className={`p-4 border-b border-blue-900/80 flex items-center gap-3 shrink-0 ${
             isCollapsed ? 'justify-center flex-col relative' : 'justify-between'
           }`}
         >
           <div className={`flex items-center gap-3 min-w-0 ${isCollapsed ? 'justify-center' : ''}`}>
             <div className="bg-white rounded-lg shadow-md p-1 flex items-center justify-center shrink-0 h-9 w-9 overflow-hidden">
               <img
-                src="/SokoPoint POS Logo.png"
-                alt="SokoPoint-POS Logo"
+                src={liveLogoUrl || '/SokoPoint POS Logo.png'}
+                alt={liveBusinessName || 'SokoPoint-POS Logo'}
                 className="h-full w-full object-contain"
                 suppressHydrationWarning
               />
@@ -535,41 +580,51 @@ export default function Sidebar({
               }`}
             >
               <h1 className="text-[15px] font-bold text-white tracking-tight leading-tight truncate">
-                {businessName}
+                {liveBusinessName || 'SokoPoint-POS'}
               </h1>
-              <p className="text-[11px] text-[#05BBBB] font-medium tracking-wide truncate">
-                ● {branchName}
+              <p className="text-[11px] text-sky-400 font-medium tracking-wide truncate">
+                &bull; {liveBranchName || 'Main Branch'}
               </p>
             </div>
           </div>
 
           <button
+            type="button"
             onClick={() => setSidebarOpen(false)}
-            className="lg:hidden text-gray-400 hover:text-white p-1.5 rounded-lg hover:bg-white/10 transition-colors"
+            className="lg:hidden text-blue-200 hover:text-white p-1.5 rounded-lg hover:bg-white/10 transition-colors cursor-pointer"
             aria-label="Close sidebar"
           >
             <X className="w-5 h-5" />
           </button>
 
           <button
+            type="button"
             onClick={() => setIsCollapsed(!isCollapsed)}
-            className={`hidden lg:flex text-[#8BCBF0] hover:text-white p-1.5 rounded-lg hover:bg-white/10 transition-all ${
+            className={`hidden lg:flex text-blue-200 hover:text-white p-1.5 rounded-lg hover:bg-white/10 transition-all cursor-pointer ${
               isCollapsed
-                ? 'absolute -right-3 top-6 bg-[#041F56] border border-[#176E84] z-50 rounded-full shadow-md'
+                ? 'absolute -right-3 top-6 bg-[#041F56] border border-blue-700 z-50 rounded-full shadow-md'
                 : ''
             }`}
             aria-label={isCollapsed ? 'Expand sidebar' : 'Collapse sidebar'}
           >
-            {isCollapsed ? <ChevronRight className="w-4 h-4" /> : <ChevronLeft className="w-4 h-4" />}
+            {isCollapsed ? (
+              <ChevronRight className="w-4 h-4" />
+            ) : (
+              <ChevronLeft className="w-4 h-4" />
+            )}
           </button>
         </div>
 
         {/* Segmented Navigation List */}
-        <nav className={`flex-1 py-4 space-y-4 overflow-y-auto custom-scrollbar ${isCollapsed ? 'px-2' : 'px-3'}`}>
+        <nav
+          className={`flex-1 py-4 space-y-4 overflow-y-auto custom-scrollbar ${
+            isCollapsed ? 'px-2' : 'px-3'
+          }`}
+        >
           {filteredSegments.map((segment, segmentIndex) => (
             <div key={`segment-${segmentIndex}`} className="mb-2">
               {!isCollapsed && (
-                <div className="pt-2 pb-2.5 px-3 text-[10px] font-extrabold text-[#05BBBB] tracking-widest uppercase">
+                <div className="pt-2 pb-2.5 px-3 text-[10px] font-extrabold text-sky-400 tracking-widest uppercase">
                   {segment.header}
                 </div>
               )}
@@ -601,7 +656,7 @@ export default function Sidebar({
                             ? 'bg-[#0554F4] text-white shadow-md font-bold'
                             : isActive && hasChildren
                             ? 'bg-[#0554F4]/25 text-white font-semibold ring-1 ring-[#0554F4]/70'
-                            : 'text-[#8BCBF0] hover:bg-white/10 hover:text-white'
+                            : 'text-blue-200 hover:bg-white/10 hover:text-white'
                         } ${isCollapsed ? 'justify-center' : 'justify-between'}`}
                         title={isCollapsed ? mod.name : undefined}
                       >
@@ -611,7 +666,7 @@ export default function Sidebar({
                         </div>
 
                         {!isCollapsed && hasChildren && (
-                          <span className="text-[#8BCBF0] shrink-0">
+                          <span className="text-blue-200 shrink-0">
                             {isModuleOpen ? (
                               <ChevronUp className="w-4 h-4 text-white" />
                             ) : (
@@ -621,9 +676,8 @@ export default function Sidebar({
                         )}
                       </Link>
 
-                      {/* Expandable Sub-Items & Nested Sub-Groups */}
                       {!isCollapsed && hasChildren && isModuleOpen && (
-                        <div className="pl-5 py-1 space-y-1 border-l border-[#176E84]/50 ml-[1.125rem] mt-1 mb-2">
+                        <div className="pl-5 py-1 space-y-1 border-l border-blue-800/70 ml-[1.125rem] mt-1 mb-2">
                           {mod.subItems?.map((sub, subIndex) => {
                             const isSubActive = isHrefActive(sub.href);
                             return (
@@ -634,7 +688,7 @@ export default function Sidebar({
                                 className={`flex items-center justify-between gap-2 px-3 py-2 rounded-xl text-[12px] font-medium transition-colors ${
                                   isSubActive
                                     ? 'text-white bg-[#0554F4] font-bold shadow-xs'
-                                    : 'text-gray-300 hover:text-white hover:bg-white/5'
+                                    : 'text-blue-100/80 hover:text-white hover:bg-white/5'
                                 }`}
                               >
                                 <span className="flex items-center gap-2.5 min-w-0">
@@ -642,7 +696,7 @@ export default function Sidebar({
                                   <span className="truncate">{sub.name}</span>
                                 </span>
                                 {sub.badge && (
-                                  <span className="px-2 py-0.5 rounded-md text-[9px] font-extrabold tracking-wide bg-emerald-500/20 text-emerald-300 border border-emerald-400/30 shrink-0">
+                                  <span className="px-2 py-0.5 rounded-md text-[9px] font-extrabold tracking-wide bg-sky-500/20 text-sky-300 border border-sky-400/30 shrink-0">
                                     {sub.badge}
                                   </span>
                                 )}
@@ -657,21 +711,21 @@ export default function Sidebar({
                                 <button
                                   type="button"
                                   onClick={() => toggleGroup(grp.name)}
-                                  className="w-full flex items-center justify-between px-3 py-2 rounded-xl text-[12px] font-semibold text-[#8BCBF0] hover:text-white hover:bg-white/5 transition-colors cursor-pointer"
+                                  className="w-full flex items-center justify-between px-3 py-2 rounded-xl text-[12px] font-semibold text-blue-200 hover:text-white hover:bg-white/5 transition-colors cursor-pointer"
                                 >
                                   <span className="flex items-center gap-2.5 min-w-0">
-                                    <Warehouse className="w-4 h-4 shrink-0 text-[#05BBBB]" />
+                                    <Warehouse className="w-4 h-4 shrink-0 text-sky-400" />
                                     <span className="truncate">{grp.name}</span>
                                   </span>
                                   {isGroupOpen ? (
-                                    <ChevronUp className="w-3.5 h-3.5 shrink-0 text-gray-400" />
+                                    <ChevronUp className="w-3.5 h-3.5 shrink-0 text-blue-300" />
                                   ) : (
-                                    <ChevronDown className="w-3.5 h-3.5 shrink-0 text-gray-400" />
+                                    <ChevronDown className="w-3.5 h-3.5 shrink-0 text-blue-300" />
                                   )}
                                 </button>
 
                                 {isGroupOpen && (
-                                  <div className="pl-4 space-y-0.5 border-l border-[#176E84]/40 ml-4">
+                                  <div className="pl-4 space-y-0.5 border-l border-blue-800/60 ml-4">
                                     {grp.items.map((item, itemIndex) => {
                                       const isItemActive = isHrefActive(item.href);
                                       return (
@@ -682,7 +736,7 @@ export default function Sidebar({
                                           className={`flex items-center gap-2.5 px-3 py-2 rounded-xl text-[12px] font-medium transition-colors ${
                                             isItemActive
                                               ? 'text-white bg-[#0554F4] font-bold shadow-xs'
-                                              : 'text-gray-300 hover:text-white hover:bg-white/5'
+                                              : 'text-blue-100/80 hover:text-white hover:bg-white/5'
                                           }`}
                                         >
                                           {getSubIcon(item.name)}
@@ -706,11 +760,16 @@ export default function Sidebar({
         </nav>
 
         {/* Footer / Sign Out */}
-        <div className={`p-4 border-t border-[#176E84]/30 bg-[#02143A] shrink-0 flex ${isCollapsed ? 'justify-center' : ''}`}>
+        <div
+          className={`p-4 border-t border-blue-900/80 bg-[#02143A] shrink-0 flex ${
+            isCollapsed ? 'justify-center' : ''
+          }`}
+        >
           <button
+            type="button"
             onClick={logout}
             title={isCollapsed ? 'Sign Out' : undefined}
-            className={`flex items-center justify-center gap-2 rounded-xl text-sm font-semibold text-red-400 hover:text-red-300 hover:bg-red-400/10 transition-colors ${
+            className={`flex items-center justify-center gap-2 rounded-xl text-sm font-semibold text-red-400 hover:text-red-300 hover:bg-red-400/10 transition-colors cursor-pointer ${
               isCollapsed ? 'p-2' : 'w-full px-4 py-2.5'
             }`}
           >
