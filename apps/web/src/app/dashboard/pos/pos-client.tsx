@@ -21,8 +21,14 @@ import {
   LogIn,
   Store,
   Truck,
+  Package,
+  RefreshCw,
+  Landmark,
+  FileText,
 } from 'lucide-react';
 import api from '../../../lib/api';
+
+const SYNC_CHANNEL_NAME = 'sokopoint-pos-sync';
 
 interface Product {
   id: string;
@@ -33,7 +39,7 @@ interface Product {
   sellingPrice: string | number;
   wholesalePrice?: string | number;
   price?: string | number;
-  stock: number;
+  stock?: number;
   minimumStock?: number;
   reorderLevel?: number;
   imageUrl?: string;
@@ -66,6 +72,7 @@ interface ReceiptData {
   taxableBase: number;
   tax: number;
   method: string;
+  paymentRef?: string;
   saleChannel: string;
   amountTendered?: number;
   change?: number;
@@ -80,18 +87,25 @@ interface ReceiptData {
   currency: string;
 }
 
+type SaleChannel = 'Retail Checkout' | 'Wholesale Dispatch' | 'Delivery';
+type PaymentMethod = 'Cash' | 'M-Pesa' | 'Card' | 'Credit' | 'Bank';
+
 export default function POSClient() {
   const [isMounted, setIsMounted] = useState(false);
+  const [tenantId, setTenantId] = useState<string>('');
   const [products, setProducts] = useState<Product[]>([]);
   const [customers, setCustomers] = useState<Customer[]>([]);
   const [cart, setCart] = useState<CartItem[]>([]);
   const [loading, setLoading] = useState(true);
+  const [syncing, setSyncing] = useState(false);
   const [processing, setProcessing] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
+  const [statusNotice, setStatusNotice] = useState<string | null>(null);
 
   const [searchQuery, setSearchQuery] = useState('');
-  const [saleChannel, setSaleChannel] = useState<'Over The Counter' | 'Delivery'>('Over The Counter');
-  const [paymentMethod, setPaymentMethod] = useState<'Cash' | 'M-Pesa' | 'Card'>('Cash');
+  const [saleChannel, setSaleChannel] = useState<SaleChannel>('Retail Checkout');
+  const [paymentMethod, setPaymentMethod] = useState<PaymentMethod>('Cash');
+  const [paymentRef, setPaymentRef] = useState('');
   const [amountTendered, setAmountTendered] = useState('');
   const [isRefundMode, setIsRefundMode] = useState(false);
   const [isMobileCartOpen, setIsMobileCartOpen] = useState(false);
@@ -107,12 +121,22 @@ export default function POSClient() {
   const [receipt, setReceipt] = useState<ReceiptData | null>(null);
   const [paperSize, setPaperSize] = useState<'80mm' | '58mm'>('80mm');
 
-  const [cashierName, setCashierName] = useState('Cashier');
-  const [businessName, setBusinessName] = useState('SokoPoint Retail');
-  const [branchName, setBranchName] = useState('Main Branch');
+  // Hydrated dynamically from /auth/me (zero mock defaults)
+  const [cashierName, setCashierName] = useState('');
+  const [businessName, setBusinessName] = useState('');
+  const [branchName, setBranchName] = useState('');
   const [currency, setCurrency] = useState('KES');
 
   const searchInputRef = useRef<HTMLInputElement>(null);
+
+  const getProductStock = (product: Product): number => {
+    if (product.stock !== undefined && product.stock !== null) return Number(product.stock);
+    if (product.reorderLevel !== undefined && product.reorderLevel !== null)
+      return Number(product.reorderLevel);
+    if (product.minimumStock !== undefined && product.minimumStock !== null)
+      return Number(product.minimumStock);
+    return 0;
+  };
 
   const getProductImageUrl = (product: Product): string => {
     if (product.imageUrl && !product.imageUrl.includes('placehold.co')) {
@@ -122,24 +146,59 @@ export default function POSClient() {
   };
 
   const getPlaceholderImage = (name: string): string =>
-    `https://ui-avatars.com/api/?name=${encodeURIComponent(name)}&background=f1f5f9&color=64748b&size=200`;
+    `https://ui-avatars.com/api/?name=${encodeURIComponent(name)}&background=eff6ff&color=041f56&size=200`;
 
-  const loadPosContext = useCallback(async () => {
+  const broadcastSync = useCallback(
+    (type: 'ORDER_CREATED' | 'ORDER_UPDATED', orderId?: string) => {
+      if (typeof window === 'undefined' || !('BroadcastChannel' in window)) return;
+      const activeTenant = tenantId || localStorage.getItem('tenantId') || '';
+      if (!activeTenant) return;
+      try {
+        const channel = new BroadcastChannel(SYNC_CHANNEL_NAME);
+        channel.postMessage({
+          type,
+          tenantId: activeTenant,
+          orderId,
+          timestamp: Date.now(),
+        });
+        channel.close();
+      } catch {
+        // Ignore unsupported environments
+      }
+    },
+    [tenantId]
+  );
+
+  const loadPosContext = useCallback(async (silent = false) => {
     try {
-      setLoading(true);
+      if (silent) {
+        setSyncing(true);
+      } else {
+        setLoading(true);
+      }
       setAuthError(null);
 
-      const [meRes, customersRes] = await Promise.all([
+      const [meRes, customersRes, productsRes] = await Promise.all([
         api.get('/auth/me').catch(() => null),
         api.get('/customers').catch(() => ({ data: { data: [] } })),
+        api.get('/products'),
       ]);
 
-      const profile = meRes?.data?.data;
+      const profile = meRes?.data?.data || meRes?.data;
+      const resolvedTenantId = String(
+        profile?.tenantId || localStorage.getItem('tenantId') || ''
+      );
+
+      if (resolvedTenantId) {
+        setTenantId(resolvedTenantId);
+        localStorage.setItem('tenantId', resolvedTenantId);
+      }
+
       if (profile) {
-        if (profile.name) setCashierName(profile.name);
-        if (profile.businessName) setBusinessName(profile.businessName);
-        if (profile.branchName) setBranchName(profile.branchName);
-        if (profile.currency) setCurrency(profile.currency);
+        setCashierName(profile.name || profile.email || 'Operator');
+        setBusinessName(profile.businessName || '');
+        setBranchName(profile.branchName || '');
+        setCurrency(profile.currency || 'KES');
       }
 
       const rawCustomers = Array.isArray(customersRes?.data?.data)
@@ -149,24 +208,31 @@ export default function POSClient() {
         : [];
       setCustomers(rawCustomers);
 
-      const productsRes = await api.get('/products');
-      const rawList = Array.isArray(productsRes.data?.data)
+      const rawProducts = Array.isArray(productsRes.data?.data)
         ? productsRes.data.data
         : Array.isArray(productsRes.data)
         ? productsRes.data
         : [];
 
-      setProducts(rawList);
+      // Defense-in-depth client tenant guard
+      const scopedProducts = resolvedTenantId
+        ? rawProducts.filter(
+            (p: Product) => !p.tenantId || String(p.tenantId) === resolvedTenantId
+          )
+        : rawProducts;
+
+      setProducts(scopedProducts);
     } catch (error: any) {
       const status = error?.response?.status;
       if (status === 401) {
         setAuthError('Unauthorized (401): Invalid or expired token. Please sign in again.');
       } else {
-        setAuthError(error?.response?.data?.message || 'Unable to load POS products.');
+        setAuthError(error?.response?.data?.message || 'Unable to load POS catalog.');
       }
-      setProducts([]);
+      if (!silent) setProducts([]);
     } finally {
       setLoading(false);
+      setSyncing(false);
     }
   }, []);
 
@@ -176,13 +242,51 @@ export default function POSClient() {
 
   useEffect(() => {
     if (isMounted) {
-      loadPosContext();
+      void loadPosContext(false);
     }
   }, [isMounted, loadPosContext]);
 
+  // Bidirectional sync: listen for refunds/voids from Sales Ledger & tenant switches
+  useEffect(() => {
+    if (!isMounted || !tenantId || typeof window === 'undefined') return;
+
+    let channel: BroadcastChannel | null = null;
+    if ('BroadcastChannel' in window) {
+      channel = new BroadcastChannel(SYNC_CHANNEL_NAME);
+      channel.onmessage = (event: MessageEvent) => {
+        const msg = event.data;
+        if (!msg) return;
+        if (msg.type === 'TENANT_CHANGED' && msg.tenantId !== tenantId) {
+          setCart([]);
+          setProducts([]);
+          void loadPosContext(false);
+          return;
+        }
+        if (
+          msg.tenantId === tenantId &&
+          (msg.type === 'ORDER_UPDATED' || msg.type === 'ORDER_CREATED')
+        ) {
+          void loadPosContext(true);
+        }
+      };
+    }
+
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        void loadPosContext(true);
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+
+    return () => {
+      channel?.close();
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+  }, [isMounted, tenantId, loadPosContext]);
+
   if (!isMounted) {
     return (
-      <div className="min-h-screen flex items-center justify-center w-full bg-slate-50">
+      <div className="min-h-screen flex items-center justify-center w-full bg-[#F4F7FB]">
         <Loader2 className="h-10 w-10 animate-spin text-[#0554F4]" />
       </div>
     );
@@ -222,7 +326,7 @@ export default function POSClient() {
       setNewCustomerForm({ name: '', phone: '', email: '' });
       setIsAddCustomerOpen(false);
     } catch (err: any) {
-      alert(err?.response?.data?.message || 'Failed to add customer.');
+      setStatusNotice(err?.response?.data?.message || 'Failed to add customer.');
     } finally {
       setSavingCustomer(false);
     }
@@ -234,21 +338,23 @@ export default function POSClient() {
   const addToCart = (product: Product) => {
     const unitPrice = getUnitPrice(product);
     if (Number.isNaN(unitPrice) || unitPrice < 0) {
-      alert('This product does not have a valid selling price configured.');
+      setStatusNotice('This product does not have a valid selling price configured.');
       return;
     }
 
-    const availableStock = Number(product.stock ?? 0);
+    const availableStock = getProductStock(product);
     if (availableStock <= 0 && !isRefundMode) {
-      alert('This product is out of stock!');
+      setStatusNotice(`${product.name} is currently out of stock.`);
       return;
     }
+
+    setStatusNotice(null);
 
     setCart((prev) => {
       const existing = prev.find((item) => item.productId === product.id);
       if (existing) {
         if (existing.quantity >= availableStock && !isRefundMode) {
-          alert(`Only ${availableStock} units available in stock!`);
+          setStatusNotice(`Only ${availableStock} units of ${product.name} available in stock.`);
           return prev;
         }
         const nextQty = existing.quantity + 1;
@@ -303,7 +409,7 @@ export default function POSClient() {
           const nextQty = item.quantity + delta;
           if (nextQty <= 0) return null;
           if (nextQty > item.maxStock && !isRefundMode) {
-            alert(`Only ${item.maxStock} units available in stock!`);
+            setStatusNotice(`Only ${item.maxStock} units available in stock.`);
             return item;
           }
           return { ...item, quantity: nextQty, subtotal: nextQty * item.unitPrice };
@@ -320,22 +426,26 @@ export default function POSClient() {
   const cartTotal = cartSubtotal;
 
   const tendered = parseFloat(amountTendered) || 0;
-  const isCashShort = paymentMethod === 'Cash' && !isRefundMode && tendered < cartTotal - 0.01;
+  const isCashShort =
+    paymentMethod === 'Cash' && !isRefundMode && tendered < cartTotal - 0.01;
   const changeDue =
-    paymentMethod === 'Cash' && tendered > cartTotal && !isRefundMode ? tendered - cartTotal : 0;
+    paymentMethod === 'Cash' && tendered > cartTotal && !isRefundMode
+      ? tendered - cartTotal
+      : 0;
   const totalItemCount = cart.reduce((sum, item) => sum + item.quantity, 0);
 
   const handleCheckout = async () => {
     if (cart.length === 0) return;
     if (isCashShort) {
-      alert('Amount tendered cannot be less than the total amount.');
+      setStatusNotice('Amount tendered cannot be less than the total amount.');
       return;
     }
 
     setProcessing(true);
+    setStatusNotice(null);
 
     try {
-      const receiptNum = `SOKO-${Math.floor(Math.random() * 900000) + 100000}`;
+      const receiptNum = `SOKO-${Date.now().toString().slice(-6)}-${Math.floor(100 + Math.random() * 900)}`;
       const normalizedMethod =
         paymentMethod === 'M-Pesa' ? 'mpesa' : paymentMethod.toLowerCase();
       const resolvedCustomerName = customerName.trim() || 'Walk-in Customer';
@@ -346,6 +456,7 @@ export default function POSClient() {
         customer: resolvedCustomerName,
         saleChannel,
         method: normalizedMethod,
+        paymentRef: paymentRef.trim() || null,
         isRefund: isRefundMode,
         items: cart.map((item) => ({
           productId: item.productId,
@@ -358,8 +469,10 @@ export default function POSClient() {
 
       const serverTotal = savedOrder ? Math.abs(Number(savedOrder.total)) : Math.abs(cartTotal);
       const serverTax = savedOrder ? Math.abs(Number(savedOrder.tax)) : Math.abs(cartTax);
-      const serverBase = savedOrder ? Math.abs(Number(savedOrder.subtotal)) : Math.abs(taxableBaseNet);
-      const serverReceiptNum = savedOrder?.orderNumber || receiptNum;
+      const serverBase = savedOrder
+        ? Math.abs(Number(savedOrder.subtotal))
+        : Math.abs(taxableBaseNet);
+      const serverReceiptNum = savedOrder?.orderNumber || savedOrder?.orderNum || receiptNum;
       const serverChange =
         paymentMethod === 'Cash' && tendered > serverTotal && !isRefundMode
           ? tendered - serverTotal
@@ -374,30 +487,41 @@ export default function POSClient() {
         taxableBase: serverBase,
         tax: serverTax,
         method: paymentMethod,
+        paymentRef: paymentRef.trim() || undefined,
         saleChannel,
         amountTendered: tendered,
         change: serverChange,
         date: now.toLocaleDateString('en-GB'),
-        time: now.toLocaleTimeString('en-US', { hour12: false, hour: '2-digit', minute: '2-digit' }),
-        cashierName,
+        time: now.toLocaleTimeString('en-US', {
+          hour12: false,
+          hour: '2-digit',
+          minute: '2-digit',
+        }),
+        cashierName: cashierName || 'Cashier',
         customerName: resolvedCustomerName,
         customerPhone,
         isRefund: isRefundMode,
-        businessName,
-        branchName,
+        businessName: businessName || 'SokoPoint POS',
+        branchName: branchName || 'Main Branch',
         currency,
       });
 
+      // Notify Sales Ledger and Dashboard tabs immediately
+      broadcastSync('ORDER_CREATED', savedOrder?.id);
+
       setCart([]);
       setAmountTendered('');
+      setPaymentRef('');
       setSelectedCustomerId('');
       setCustomerName('Walk-in Customer');
       setCustomerPhone(null);
       setIsRefundMode(false);
       setIsMobileCartOpen(false);
-      await loadPosContext();
+      await loadPosContext(true);
     } catch (error: any) {
-      alert(error?.response?.data?.message || 'Checkout failed. Server refused transaction.');
+      setStatusNotice(
+        error?.response?.data?.message || 'Checkout failed. Server refused transaction.'
+      );
     } finally {
       setProcessing(false);
     }
@@ -442,11 +566,11 @@ export default function POSClient() {
 
       <div
         id="pos-layout"
-        className="flex flex-col lg:flex-row w-full bg-slate-50 relative print:hidden h-[calc(100vh-4rem)] overflow-hidden"
+        className="flex flex-col lg:flex-row w-full bg-[#F4F7FB] relative print:hidden h-[calc(100dvh-4rem)] overflow-hidden"
       >
         {/* LEFT PANEL: Product Catalog */}
-        <div className="flex flex-col w-full lg:flex-1 h-full overflow-hidden bg-white lg:border-r lg:border-slate-200">
-          <div className="p-3 sm:p-4 border-b border-slate-200 bg-white z-10 shrink-0 shadow-sm flex flex-col sm:flex-row gap-2.5 sm:gap-3">
+        <div className="flex flex-col w-full lg:flex-1 h-full overflow-hidden bg-white lg:border-r lg:border-blue-100">
+          <div className="p-3 sm:p-4 border-b border-blue-100 bg-white z-10 shrink-0 shadow-xs flex flex-col sm:flex-row gap-2.5 sm:gap-3">
             <div className="relative flex-1">
               <Search className="absolute left-3.5 top-1/2 -translate-y-1/2 h-4 w-4 text-slate-400" />
               <input
@@ -456,22 +580,50 @@ export default function POSClient() {
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
                 onKeyDown={handleBarcodeScan}
-                className="w-full pl-10 pr-4 py-2.5 bg-slate-50 border border-slate-200 rounded-xl focus:ring-2 focus:ring-[#0554F4] focus:border-[#0554F4] focus:bg-white transition-all text-sm outline-none placeholder:text-slate-400"
+                className="w-full pl-10 pr-4 py-2.5 bg-[#F4F7FB] border border-blue-100 rounded-xl focus:ring-2 focus:ring-[#0554F4] focus:border-[#0554F4] focus:bg-white transition-all text-sm outline-none placeholder:text-slate-400"
               />
             </div>
-            <button
-              onClick={() => setIsRefundMode(!isRefundMode)}
-              className={`px-4 py-2.5 rounded-xl text-xs font-bold transition-all whitespace-nowrap ${
-                isRefundMode
-                  ? 'bg-red-100 text-red-700 border border-red-300'
-                  : 'bg-slate-100 text-slate-600 border border-slate-200 hover:bg-slate-200'
-              }`}
-            >
-              {isRefundMode ? '🔴 Refund Mode' : 'Return / Refund'}
-            </button>
+
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => void loadPosContext(true)}
+                disabled={syncing || loading}
+                className="px-3 py-2.5 rounded-xl text-xs font-bold bg-[#F4F7FB] hover:bg-blue-50 text-[#041F56] border border-blue-100 inline-flex items-center gap-1.5 transition-all cursor-pointer"
+                title="Refresh live catalog and stock"
+              >
+                <RefreshCw className={`h-3.5 w-3.5 text-[#0554F4] ${syncing ? 'animate-spin' : ''}`} />
+                <span className="hidden sm:inline">Sync</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setIsRefundMode(!isRefundMode)}
+                className={`px-4 py-2.5 rounded-xl text-xs font-bold transition-all whitespace-nowrap cursor-pointer ${
+                  isRefundMode
+                    ? 'bg-red-100 text-red-700 border border-red-300'
+                    : 'bg-[#F4F7FB] text-[#041F56] border border-blue-100 hover:bg-blue-50'
+                }`}
+              >
+                {isRefundMode ? 'Refund Mode Active' : 'Return / Refund'}
+              </button>
+            </div>
           </div>
 
-          <div className="flex-1 overflow-y-auto p-3 sm:p-4 pb-24 lg:pb-4 custom-scrollbar bg-slate-50/50">
+          {statusNotice && (
+            <div className="px-4 py-2.5 bg-amber-50 border-b border-amber-200 text-amber-800 text-xs font-semibold flex items-center justify-between gap-2 shrink-0">
+              <span>{statusNotice}</span>
+              <button
+                type="button"
+                onClick={() => setStatusNotice(null)}
+                className="text-amber-600 hover:text-amber-900 cursor-pointer"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+          )}
+
+          <div className="flex-1 overflow-y-auto p-3 sm:p-4 pb-24 lg:pb-4 custom-scrollbar bg-[#F4F7FB]">
             {loading ? (
               <div className="h-full flex items-center justify-center">
                 <Loader2 className="h-10 w-10 animate-spin text-[#0554F4]" />
@@ -481,8 +633,9 @@ export default function POSClient() {
                 <p className="text-sm font-bold text-red-600 mb-3">{authError}</p>
                 <div className="flex items-center gap-3">
                   <button
-                    onClick={loadPosContext}
-                    className="px-4 py-2 bg-slate-200 text-slate-800 text-xs font-bold rounded-xl hover:bg-slate-300 transition-colors"
+                    type="button"
+                    onClick={() => void loadPosContext(false)}
+                    className="px-4 py-2 bg-slate-200 text-slate-800 text-xs font-bold rounded-xl hover:bg-slate-300 transition-colors cursor-pointer"
                   >
                     Retry
                   </button>
@@ -495,31 +648,32 @@ export default function POSClient() {
                 </div>
               </div>
             ) : filteredProducts.length === 0 ? (
-              <div className="h-full flex flex-col items-center justify-center text-slate-500">
-                <ShoppingCart className="h-16 w-16 mb-4 text-slate-300" />
-                <p className="text-lg font-medium">No products found.</p>
-                <p className="text-xs text-slate-400 mt-1">
+              <div className="h-full flex flex-col items-center justify-center text-slate-500 text-center p-6">
+                <ShoppingCart className="h-16 w-16 mb-4 text-blue-200" />
+                <p className="text-lg font-bold text-[#041F56]">No products found.</p>
+                <p className="text-xs text-slate-500 mt-1">
                   Add products in your inventory catalog or adjust your search.
                 </p>
               </div>
             ) : (
               <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 xl:grid-cols-5 2xl:grid-cols-6 gap-3 sm:gap-4">
                 {filteredProducts.map((product) => {
-                  const qty = Number(product.stock ?? 0);
+                  const qty = getProductStock(product);
                   const itemPrice = getUnitPrice(product);
                   const isOutOfStock = qty <= 0;
-                  const lowStockLimit = Number(product.reorderLevel || product.minimumStock || 5);
+                  const lowStockLimit = Number(product.minimumStock || 5);
                   const imgSrc = getProductImageUrl(product);
 
                   return (
                     <button
+                      type="button"
                       key={product.id}
                       onClick={() => addToCart(product)}
                       disabled={isOutOfStock && !isRefundMode}
-                      className={`group flex flex-col text-left rounded-2xl border transition-all bg-white overflow-hidden ${
+                      className={`group flex flex-col text-left rounded-2xl border transition-all bg-white overflow-hidden cursor-pointer ${
                         isOutOfStock && !isRefundMode
                           ? 'border-red-100 opacity-60 cursor-not-allowed'
-                          : `border-slate-200 hover:shadow-xl active:scale-[0.98] ${
+                          : `border-blue-100 hover:shadow-xl active:scale-[0.98] ${
                               isRefundMode ? 'hover:border-red-500' : 'hover:border-[#0554F4]'
                             }`
                       }`}
@@ -544,8 +698,8 @@ export default function POSClient() {
                           }}
                         />
                         {isOutOfStock && !isRefundMode && (
-                          <div className="absolute inset-0 bg-white/70 backdrop-blur-[2px] flex items-center justify-center z-10">
-                            <span className="bg-red-600 text-white text-[10px] font-bold px-3 py-1 rounded-full uppercase tracking-widest shadow-sm">
+                          <div className="absolute inset-0 bg-white/75 backdrop-blur-[2px] flex items-center justify-center z-10">
+                            <span className="bg-red-600 text-white text-[10px] font-bold px-3 py-1 rounded-full uppercase tracking-widest shadow-xs">
                               Out of Stock
                             </span>
                           </div>
@@ -553,7 +707,7 @@ export default function POSClient() {
                       </div>
 
                       <div className="p-3 flex flex-col flex-1 w-full min-w-0">
-                        <h3 className="font-bold text-sm text-slate-900 line-clamp-2 leading-tight mb-1.5 w-full">
+                        <h3 className="font-bold text-sm text-[#041F56] line-clamp-2 leading-tight mb-1.5 w-full">
                           {product.name}
                         </h3>
                         <div className="flex items-center justify-between gap-1 text-[11px]">
@@ -567,17 +721,21 @@ export default function POSClient() {
                           </span>
                         </div>
                         <div className="w-full flex items-center justify-between mt-auto pt-2.5 border-t border-slate-100">
-                          <span className="font-extrabold text-sm text-slate-900 truncate">
+                          <span className="font-extrabold text-sm text-[#041F56] truncate">
                             {currency} {itemPrice.toLocaleString('en-US')}
                           </span>
                           <div
                             className={`h-7 w-7 rounded-full flex items-center justify-center transition-all shrink-0 ${
                               isRefundMode
                                 ? 'bg-red-50 text-red-600 group-hover:bg-red-600 group-hover:text-white'
-                                : 'bg-[#0554F4]/10 text-[#0554F4] group-hover:bg-[#0554F4] group-hover:text-white'
+                                : 'bg-blue-50 text-[#0554F4] group-hover:bg-[#0554F4] group-hover:text-white'
                             }`}
                           >
-                            {isRefundMode ? <Minus className="h-4 w-4" /> : <Plus className="h-4 w-4" />}
+                            {isRefundMode ? (
+                              <Minus className="h-4 w-4" />
+                            ) : (
+                              <Plus className="h-4 w-4" />
+                            )}
                           </div>
                         </div>
                       </div>
@@ -590,23 +748,26 @@ export default function POSClient() {
         </div>
 
         {/* Mobile Floating Cart Trigger */}
-        <div className="lg:hidden fixed bottom-0 left-0 right-0 bg-[#041F56] text-white p-3.5 flex justify-between items-center shadow-2xl z-40 border-t border-[#176E84]/40">
+        <div className="lg:hidden fixed bottom-0 left-0 right-0 bg-[#041F56] text-white p-3.5 flex justify-between items-center shadow-2xl z-40 border-t border-blue-800">
           <button
+            type="button"
             onClick={() => setIsMobileCartOpen(true)}
-            className="flex items-center justify-between w-full gap-3"
+            className="flex items-center justify-between w-full gap-3 cursor-pointer"
           >
             <div className="flex items-center gap-3">
-              <div className="bg-[#62C02A] p-2 rounded-xl text-white">
+              <div className="bg-[#0554F4] p-2 rounded-xl text-white">
                 <ShoppingCart className="h-5 w-5" />
               </div>
               <div className="text-left">
-                <p className="text-[11px] text-[#8BCBF0] font-medium">{totalItemCount} items in cart</p>
+                <p className="text-[11px] text-sky-300 font-medium">
+                  {totalItemCount} items in cart
+                </p>
                 <p className="text-base font-black">
                   {currency} {cartTotal.toLocaleString('en-US', { minimumFractionDigits: 2 })}
                 </p>
               </div>
             </div>
-            <div className="flex items-center gap-1 bg-white/10 px-3 py-2 rounded-xl text-xs font-bold">
+            <div className="flex items-center gap-1 bg-white/15 px-3 py-2 rounded-xl text-xs font-bold">
               <span>Checkout</span>
               <ChevronUp className="h-4 w-4" />
             </div>
@@ -617,12 +778,12 @@ export default function POSClient() {
         <div
           className={`
             fixed lg:static inset-x-0 bottom-0 z-50 lg:z-20
-            w-full lg:w-[390px] xl:w-[430px]
-            h-[85vh] lg:h-full
+            w-full lg:w-[400px] xl:w-[440px]
+            h-[88dvh] lg:h-full
             bg-white lg:shadow-2xl flex flex-col shrink-0
             transition-transform duration-300 ease-in-out
             ${isMobileCartOpen ? 'translate-y-0' : 'translate-y-full lg:translate-y-0'}
-            rounded-t-3xl lg:rounded-none border-t lg:border-t-0 border-slate-200
+            rounded-t-3xl lg:rounded-none border-t lg:border-t-0 border-blue-100
           `}
         >
           <div className="lg:hidden flex justify-center pt-2.5 pb-1 bg-slate-100 rounded-t-3xl">
@@ -630,21 +791,24 @@ export default function POSClient() {
           </div>
 
           <div
-            className={`p-3 sm:p-4 text-white flex justify-between items-center shrink-0 ${
-              isRefundMode ? 'bg-[#4a1c1c]' : 'bg-[#041F56]'
+            className={`p-3.5 sm:p-4 text-white flex justify-between items-center shrink-0 ${
+              isRefundMode ? 'bg-red-900' : 'bg-[#041F56]'
             }`}
           >
             <h2 className="font-bold text-base flex items-center gap-2">
-              <ShoppingCart className={`h-4 w-4 ${isRefundMode ? 'text-red-400' : 'text-[#05BBBB]'}`} />
+              <ShoppingCart
+                className={`h-4 w-4 ${isRefundMode ? 'text-red-300' : 'text-[#0EA5E9]'}`}
+              />
               {isRefundMode ? 'Refund Order' : 'Current Order'}
             </h2>
             <div className="flex items-center gap-2">
-              <span className="bg-white/10 px-3 py-1 rounded-lg text-xs font-bold tracking-wider">
+              <span className="bg-white/15 px-3 py-1 rounded-lg text-xs font-bold tracking-wider">
                 {totalItemCount} items
               </span>
               <button
+                type="button"
                 onClick={() => setIsMobileCartOpen(false)}
-                className="lg:hidden text-slate-300 hover:text-white p-1"
+                className="lg:hidden text-blue-200 hover:text-white p-1 cursor-pointer"
                 aria-label="Close cart"
               >
                 <X className="h-5 w-5" />
@@ -653,14 +817,14 @@ export default function POSClient() {
           </div>
 
           {/* Linked Customer Selector + Quick Add Customer */}
-          <div className="p-3 bg-slate-50 border-b border-slate-200 space-y-2 shrink-0">
+          <div className="p-3 bg-[#F8FAFC] border-b border-blue-100 space-y-2 shrink-0">
             <div className="flex items-center gap-2">
               <div className="relative flex-1">
                 <User className="h-3.5 w-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
                 <select
                   value={selectedCustomerId}
                   onChange={(e) => handleSelectCustomer(e.target.value)}
-                  className="w-full pl-8 pr-3 py-2 bg-white border border-slate-200 rounded-xl text-xs font-semibold text-slate-700 outline-none focus:ring-2 focus:ring-[#0554F4]"
+                  className="w-full pl-8 pr-3 py-2 bg-white border border-blue-100 rounded-xl text-xs font-semibold text-[#041F56] outline-none focus:ring-2 focus:ring-[#0554F4]"
                 >
                   <option value="">Walk-in Customer</option>
                   {customers.map((c) => (
@@ -674,7 +838,7 @@ export default function POSClient() {
                 type="button"
                 onClick={() => setIsAddCustomerOpen(true)}
                 title="Add new customer"
-                className="px-2.5 py-2 bg-[#0554F4] hover:bg-[#041F56] text-white rounded-xl text-xs font-bold flex items-center gap-1 shrink-0 transition-colors"
+                className="px-3 py-2 bg-[#0554F4] hover:bg-[#0441c4] text-white rounded-xl text-xs font-bold flex items-center gap-1 shrink-0 transition-colors cursor-pointer"
               >
                 <UserPlus className="h-3.5 w-3.5" /> Add
               </button>
@@ -686,50 +850,61 @@ export default function POSClient() {
                 value={customerName}
                 onChange={(e) => setCustomerName(e.target.value)}
                 placeholder="Customer Name (prints on receipt)"
-                className="w-full px-3 py-1.5 bg-white border border-slate-200 rounded-xl text-xs font-medium text-slate-700 outline-none focus:ring-1 focus:ring-[#0554F4]"
+                className="w-full px-3 py-1.5 bg-white border border-blue-100 rounded-xl text-xs font-medium text-[#041F56] outline-none focus:ring-1 focus:ring-[#0554F4]"
               />
             )}
           </div>
 
           {/* Cart Items */}
-          <div className="flex-1 overflow-y-auto p-3 custom-scrollbar bg-slate-50/50 space-y-2">
+          <div className="flex-1 overflow-y-auto p-3 custom-scrollbar bg-[#F4F7FB] space-y-2">
             {cart.length === 0 ? (
               <div className="h-full flex flex-col items-center justify-center text-slate-400 py-10">
-                <ShoppingCart className="h-12 w-12 mb-3 text-slate-300" />
-                <p className="font-bold text-sm text-slate-500">Cart is empty</p>
-                <p className="text-xs text-slate-400 mt-1">Scan a barcode or tap a product to begin</p>
+                <ShoppingCart className="h-12 w-12 mb-3 text-blue-200" />
+                <p className="font-bold text-sm text-[#041F56]">Cart is empty</p>
+                <p className="text-xs text-slate-500 mt-1">
+                  Scan a barcode or tap a product to begin
+                </p>
               </div>
             ) : (
               cart.map((item) => (
                 <div
                   key={item.cartId}
-                  className="bg-white p-3 rounded-2xl border border-slate-200 shadow-sm flex flex-col gap-2 transition-all hover:border-slate-300"
+                  className="bg-white p-3 rounded-2xl border border-blue-100 shadow-xs flex flex-col gap-2 transition-all hover:border-blue-300"
                 >
                   <div className="flex justify-between items-start gap-3">
-                    <h4 className="font-bold text-sm text-slate-900 leading-snug">{item.name}</h4>
+                    <h4 className="font-bold text-sm text-[#041F56] leading-snug">{item.name}</h4>
                     <button
+                      type="button"
                       onClick={() => removeFromCart(item.cartId)}
-                      className="text-slate-400 hover:text-red-500 hover:bg-red-50 p-1.5 rounded-xl transition-colors shrink-0"
+                      className="text-slate-400 hover:text-red-500 hover:bg-red-50 p-1.5 rounded-xl transition-colors shrink-0 cursor-pointer"
                     >
                       <Trash2 className="h-4 w-4" />
                     </button>
                   </div>
-                  <div className="flex justify-between items-center mt-auto border-t border-slate-50 pt-2">
-                    <span className={`font-extrabold text-sm ${isRefundMode ? 'text-red-600' : 'text-slate-900'}`}>
+                  <div className="flex justify-between items-center mt-auto border-t border-slate-100 pt-2">
+                    <span
+                      className={`font-extrabold text-sm ${
+                        isRefundMode ? 'text-red-600' : 'text-[#041F56]'
+                      }`}
+                    >
                       {isRefundMode ? '-' : ''}
                       {currency} {item.subtotal.toLocaleString('en-US')}
                     </span>
-                    <div className="flex items-center gap-1.5 bg-slate-50 rounded-xl p-1 border border-slate-100">
+                    <div className="flex items-center gap-1.5 bg-[#F4F7FB] rounded-xl p-1 border border-blue-100">
                       <button
+                        type="button"
                         onClick={() => updateQuantity(item.cartId, -1)}
-                        className="h-7 w-7 flex items-center justify-center bg-white shadow-sm rounded-lg text-slate-600 hover:bg-slate-100 active:scale-95"
+                        className="h-7 w-7 flex items-center justify-center bg-white shadow-xs rounded-lg text-[#041F56] hover:bg-blue-50 active:scale-95 cursor-pointer"
                       >
                         <Minus className="h-3 w-3" />
                       </button>
-                      <span className="text-xs font-bold w-6 text-center text-slate-900">{item.quantity}</span>
+                      <span className="text-xs font-bold w-6 text-center text-[#041F56]">
+                        {item.quantity}
+                      </span>
                       <button
+                        type="button"
                         onClick={() => updateQuantity(item.cartId, 1)}
-                        className="h-7 w-7 flex items-center justify-center bg-white shadow-sm rounded-lg text-slate-600 hover:bg-slate-100 active:scale-95"
+                        className="h-7 w-7 flex items-center justify-center bg-white shadow-xs rounded-lg text-[#041F56] hover:bg-blue-50 active:scale-95 cursor-pointer"
                       >
                         <Plus className="h-3 w-3" />
                       </button>
@@ -741,91 +916,122 @@ export default function POSClient() {
           </div>
 
           {/* Payment & Fulfillment Footer */}
-          <div className="p-3 sm:p-4 bg-white border-t border-slate-200 shrink-0 shadow-[0_-4px_20px_rgba(0,0,0,0.03)] z-10">
-            {/* Fulfillment Channel: Over The Counter vs Delivery */}
+          <div className="p-3 sm:p-4 bg-white border-t border-blue-100 shrink-0 shadow-[0_-4px_20px_rgba(4,31,86,0.04)] z-10 space-y-3">
+            {/* Fulfillment Channel */}
             {!isRefundMode && (
-              <div className="grid grid-cols-2 gap-2 mb-3">
-                <button
-                  type="button"
-                  onClick={() => setSaleChannel('Over The Counter')}
-                  className={`py-2 px-2.5 rounded-xl border text-[11px] font-bold inline-flex items-center justify-center gap-1.5 transition-all ${
-                    saleChannel === 'Over The Counter'
-                      ? 'border-[#0554F4] bg-[#0554F4]/10 text-[#0554F4]'
-                      : 'border-slate-200 text-slate-500 hover:bg-slate-50'
-                  }`}
-                >
-                  <Store className="w-3.5 h-3.5" /> Over The Counter
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setSaleChannel('Delivery')}
-                  className={`py-2 px-2.5 rounded-xl border text-[11px] font-bold inline-flex items-center justify-center gap-1.5 transition-all ${
-                    saleChannel === 'Delivery'
-                      ? 'border-[#0554F4] bg-[#0554F4]/10 text-[#0554F4]'
-                      : 'border-slate-200 text-slate-500 hover:bg-slate-50'
-                  }`}
-                >
-                  <Truck className="w-3.5 h-3.5" /> Delivery
-                </button>
+              <div className="grid grid-cols-3 gap-1.5">
+                {(
+                  [
+                    { label: 'Retail Checkout', short: 'Retail', icon: Store },
+                    { label: 'Wholesale Dispatch', short: 'Wholesale', icon: Package },
+                    { label: 'Delivery', short: 'Delivery', icon: Truck },
+                  ] as const
+                ).map(({ label, short, icon: Icon }) => (
+                  <button
+                    key={label}
+                    type="button"
+                    onClick={() => setSaleChannel(label)}
+                    className={`py-2 px-2 rounded-xl border text-[11px] font-bold inline-flex items-center justify-center gap-1 transition-all cursor-pointer ${
+                      saleChannel === label
+                        ? 'border-[#0554F4] bg-blue-50 text-[#0554F4]'
+                        : 'border-slate-200 text-slate-600 hover:bg-slate-50'
+                    }`}
+                  >
+                    <Icon className="w-3.5 h-3.5 shrink-0" />
+                    <span className="truncate">{short}</span>
+                  </button>
+                ))}
               </div>
             )}
 
+            {/* Payment Method Selector */}
             {!isRefundMode && (
-              <div className="mb-3">
+              <div>
                 <p className="text-[10px] font-bold text-slate-400 uppercase tracking-widest mb-1.5">
                   Payment Method
                 </p>
-                <div className="grid grid-cols-3 gap-2">
-                  {(['Cash', 'M-Pesa', 'Card'] as const).map((method) => (
+                <div className="grid grid-cols-5 gap-1.5">
+                  {(
+                    [
+                      { key: 'Cash', icon: Banknote },
+                      { key: 'M-Pesa', icon: Smartphone },
+                      { key: 'Card', icon: CreditCard },
+                      { key: 'Credit', icon: FileText },
+                      { key: 'Bank', icon: Landmark },
+                    ] as const
+                  ).map(({ key, icon: Icon }) => (
                     <button
-                      key={method}
-                      onClick={() => setPaymentMethod(method)}
-                      className={`flex flex-col items-center justify-center py-1.5 lg:py-2 px-2 rounded-xl border-2 transition-all ${
-                        paymentMethod === method
-                          ? 'border-[#0554F4] bg-[#0554F4]/10 text-[#0554F4]'
-                          : 'border-slate-100 text-slate-500 hover:bg-slate-50'
+                      key={key}
+                      type="button"
+                      onClick={() => setPaymentMethod(key)}
+                      className={`flex flex-col items-center justify-center py-2 px-1 rounded-xl border transition-all cursor-pointer ${
+                        paymentMethod === key
+                          ? 'border-[#0554F4] bg-blue-50 text-[#0554F4]'
+                          : 'border-slate-200 text-slate-500 hover:bg-slate-50'
                       }`}
                     >
-                      {method === 'Cash' ? (
-                        <Banknote className="h-4 w-4 mb-1" />
-                      ) : method === 'M-Pesa' ? (
-                        <Smartphone className="h-4 w-4 mb-1" />
-                      ) : (
-                        <CreditCard className="h-4 w-4 mb-1" />
-                      )}
-                      <span className="text-[11px] font-bold">{method}</span>
+                      <Icon className="h-4 w-4 mb-1" />
+                      <span className="text-[10px] font-bold">{key}</span>
                     </button>
                   ))}
                 </div>
               </div>
             )}
 
+            {/* Cash Tendered OR Payment Reference Input */}
             {!isRefundMode && paymentMethod === 'Cash' && (
-              <div className="flex gap-2 mb-3">
+              <div className="flex gap-2 items-stretch">
                 <div className="flex-1 relative">
-                  <span className="absolute left-3 top-1.5 text-[9px] font-bold text-slate-400 uppercase">
-                    Tendered
+                  <span className="absolute left-3 top-1/2 -translate-y-1/2 text-[9px] font-bold text-slate-400 uppercase">
+                    Cash
                   </span>
                   <input
                     type="number"
                     value={amountTendered}
                     onChange={(e) => setAmountTendered(e.target.value)}
                     placeholder="0.00"
-                    className="w-full pl-16 pr-3 py-1.5 bg-slate-50 border border-slate-200 rounded-xl text-sm font-bold focus:ring-1 focus:ring-[#0554F4] outline-none"
+                    className="w-full pl-12 pr-3 py-2 bg-[#F4F7FB] border border-blue-100 rounded-xl text-sm font-bold text-[#041F56] focus:ring-1 focus:ring-[#0554F4] outline-none"
                   />
                 </div>
-                {tendered > cartTotal && (
-                  <div className="flex-1 bg-slate-50 border border-slate-200 rounded-xl py-1 px-3 flex flex-col justify-center text-right">
-                    <span className="text-[9px] font-bold text-slate-400 uppercase">Change Due</span>
-                    <span className="text-sm font-black text-[#62C02A]">
-                      {currency} {changeDue.toLocaleString('en-US', { minimumFractionDigits: 2 })}
-                    </span>
-                  </div>
+                {cartTotal > 0 && tendered < cartTotal ? (
+                  <button
+                    type="button"
+                    onClick={() => setAmountTendered(cartTotal.toFixed(2))}
+                    className="px-3 py-2 rounded-xl bg-blue-50 hover:bg-blue-100 text-[#0554F4] border border-blue-200 text-[11px] font-bold whitespace-nowrap cursor-pointer"
+                  >
+                    Exact
+                  </button>
+                ) : (
+                  tendered > cartTotal && (
+                    <div className="bg-blue-50 border border-blue-200 rounded-xl py-1 px-3 flex flex-col justify-center text-right">
+                      <span className="text-[9px] font-bold text-slate-500 uppercase">
+                        Change Due
+                      </span>
+                      <span className="text-sm font-black text-[#0554F4]">
+                        {currency} {changeDue.toLocaleString('en-US', { minimumFractionDigits: 2 })}
+                      </span>
+                    </div>
+                  )
                 )}
               </div>
             )}
 
-            <div className="space-y-1 mb-3 text-xs lg:text-sm">
+            {!isRefundMode && paymentMethod !== 'Cash' && (
+              <input
+                type="text"
+                value={paymentRef}
+                onChange={(e) => setPaymentRef(e.target.value)}
+                placeholder={
+                  paymentMethod === 'M-Pesa'
+                    ? 'M-Pesa Receipt Code (e.g. SLK9X2A1B)'
+                    : `${paymentMethod} Reference / Approval # (Optional)`
+                }
+                className="w-full px-3.5 py-2 bg-[#F4F7FB] border border-blue-100 rounded-xl text-xs font-semibold text-[#041F56] focus:bg-white focus:ring-1 focus:ring-[#0554F4] outline-none"
+              />
+            )}
+
+            {/* Totals Breakdown */}
+            <div className="space-y-1 text-xs">
               <div className="flex justify-between text-slate-500 font-medium">
                 <span>Taxable Base Net</span>
                 <span>
@@ -838,23 +1044,36 @@ export default function POSClient() {
                   {currency} {cartTax.toLocaleString('en-US', { minimumFractionDigits: 2 })}
                 </span>
               </div>
-              <div className="flex justify-between text-lg lg:text-xl font-black text-slate-900 pt-2 border-t border-slate-200 mt-2">
-                <span>Total Paid</span>
-                <span className={isRefundMode ? 'text-red-600' : 'text-[#62C02A]'}>
+              <div className="flex justify-between text-lg font-black text-[#041F56] pt-2 border-t border-slate-100 mt-1.5">
+                <span>{paymentMethod === 'Credit' && !isRefundMode ? 'Credit Total' : 'Total Paid'}</span>
+                <span className={isRefundMode ? 'text-red-600' : 'text-[#0554F4]'}>
                   {currency} {cartTotal.toLocaleString('en-US', { minimumFractionDigits: 2 })}
                 </span>
               </div>
             </div>
 
             <button
+              type="button"
               onClick={handleCheckout}
               disabled={cart.length === 0 || processing || isCashShort}
-              className={`w-full py-3 lg:py-3.5 text-white text-sm font-bold rounded-2xl flex items-center justify-center gap-2 transition-all active:scale-[0.98] shadow-lg disabled:opacity-50 disabled:cursor-not-allowed ${
-                isRefundMode ? 'bg-red-500 hover:bg-red-600' : 'bg-[#62C02A] hover:bg-[#57ad25]'
+              className={`w-full py-3.5 text-white text-sm font-bold rounded-2xl flex items-center justify-center gap-2 transition-all active:scale-[0.98] shadow-lg disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer ${
+                isRefundMode
+                  ? 'bg-red-600 hover:bg-red-700 shadow-red-600/20'
+                  : 'bg-[#0554F4] hover:bg-[#0441c4] shadow-blue-600/25'
               }`}
             >
-              {processing ? <Loader2 className="h-4 w-4 animate-spin" /> : <CheckCircle2 className="h-4 w-4" />}
-              {processing ? 'Processing...' : isRefundMode ? 'Process Refund' : 'Complete Checkout'}
+              {processing ? (
+                <Loader2 className="h-4 w-4 animate-spin" />
+              ) : (
+                <CheckCircle2 className="h-4 w-4" />
+              )}
+              {processing
+                ? 'Syncing Order...'
+                : isRefundMode
+                ? 'Process Refund'
+                : paymentMethod === 'Credit'
+                ? 'Post Credit Order'
+                : 'Complete Checkout'}
             </button>
           </div>
         </div>
@@ -862,65 +1081,73 @@ export default function POSClient() {
 
       {/* QUICK ADD CUSTOMER MODAL */}
       {isAddCustomerOpen && (
-        <div className="fixed inset-0 z-[9998] bg-slate-900/60 backdrop-blur-sm flex items-center justify-center p-4">
-          <div className="bg-white rounded-3xl shadow-2xl w-full max-w-md p-6 space-y-4">
+        <div className="fixed inset-0 z-[9998] bg-[#041F56]/60 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-white rounded-3xl shadow-2xl w-full max-w-md p-6 space-y-4 border border-blue-100">
             <div className="flex items-center justify-between pb-3 border-b border-slate-100">
               <h2 className="text-lg font-black text-[#041F56]">Add New Customer</h2>
               <button
                 type="button"
                 onClick={() => setIsAddCustomerOpen(false)}
-                className="text-slate-400 hover:text-slate-700 p-1"
+                className="text-slate-400 hover:text-slate-700 p-1 cursor-pointer"
               >
                 <X className="h-5 w-5" />
               </button>
             </div>
             <form onSubmit={handleQuickAddCustomer} className="space-y-3.5">
               <div>
-                <label className="block text-xs font-bold text-slate-700 mb-1">Full Name / Business Name *</label>
+                <label className="block text-xs font-bold text-[#041F56] mb-1">
+                  Full Name / Business Name *
+                </label>
                 <input
                   required
                   type="text"
                   value={newCustomerForm.name}
                   onChange={(e) => setNewCustomerForm({ ...newCustomerForm, name: e.target.value })}
                   placeholder="e.g. Jane Wanjiku or Kilimani Mart"
-                  className="w-full px-3.5 py-2.5 bg-slate-50 border border-slate-200 rounded-xl text-sm outline-none focus:ring-2 focus:ring-[#0554F4]"
+                  className="w-full px-3.5 py-2.5 bg-[#F4F7FB] border border-blue-100 rounded-xl text-sm outline-none focus:bg-white focus:ring-2 focus:ring-[#0554F4]"
                 />
               </div>
               <div>
-                <label className="block text-xs font-bold text-slate-700 mb-1">Phone Number</label>
+                <label className="block text-xs font-bold text-[#041F56] mb-1">Phone Number</label>
                 <input
                   type="text"
                   value={newCustomerForm.phone}
-                  onChange={(e) => setNewCustomerForm({ ...newCustomerForm, phone: e.target.value })}
+                  onChange={(e) =>
+                    setNewCustomerForm({ ...newCustomerForm, phone: e.target.value })
+                  }
                   placeholder="e.g. 0712 345 678"
-                  className="w-full px-3.5 py-2.5 bg-slate-50 border border-slate-200 rounded-xl text-sm outline-none focus:ring-2 focus:ring-[#0554F4]"
+                  className="w-full px-3.5 py-2.5 bg-[#F4F7FB] border border-blue-100 rounded-xl text-sm outline-none focus:bg-white focus:ring-2 focus:ring-[#0554F4]"
                 />
               </div>
               <div>
-                <label className="block text-xs font-bold text-slate-700 mb-1">Email (Optional)</label>
+                <label className="block text-xs font-bold text-[#041F56] mb-1">
+                  Email (Optional)
+                </label>
                 <input
                   type="email"
                   value={newCustomerForm.email}
-                  onChange={(e) => setNewCustomerForm({ ...newCustomerForm, email: e.target.value })}
+                  onChange={(e) =>
+                    setNewCustomerForm({ ...newCustomerForm, email: e.target.value })
+                  }
                   placeholder="customer@example.com"
-                  className="w-full px-3.5 py-2.5 bg-slate-50 border border-slate-200 rounded-xl text-sm outline-none focus:ring-2 focus:ring-[#0554F4]"
+                  className="w-full px-3.5 py-2.5 bg-[#F4F7FB] border border-blue-100 rounded-xl text-sm outline-none focus:bg-white focus:ring-2 focus:ring-[#0554F4]"
                 />
               </div>
               <div className="flex justify-end gap-2 pt-2">
                 <button
                   type="button"
                   onClick={() => setIsAddCustomerOpen(false)}
-                  className="px-4 py-2.5 bg-slate-100 text-slate-700 text-xs font-bold rounded-xl"
+                  className="px-4 py-2.5 bg-slate-100 text-slate-700 text-xs font-bold rounded-xl cursor-pointer"
                 >
                   Cancel
                 </button>
                 <button
                   type="submit"
                   disabled={savingCustomer}
-                  className="px-5 py-2.5 bg-[#0554F4] hover:bg-[#041F56] text-white text-xs font-bold rounded-xl flex items-center gap-1.5 disabled:opacity-50"
+                  className="px-5 py-2.5 bg-[#0554F4] hover:bg-[#0441c4] text-white text-xs font-bold rounded-xl flex items-center gap-1.5 disabled:opacity-50 cursor-pointer"
                 >
                   {savingCustomer && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
-                  Save & Select
+                  Save &amp; Select
                 </button>
               </div>
             </form>
@@ -930,30 +1157,33 @@ export default function POSClient() {
 
       {/* DYNAMIC TENANT RECEIPT OVERLAY */}
       {receipt && (
-        <div className="fixed inset-0 z-[9999] bg-slate-900/80 backdrop-blur-sm flex items-center justify-center p-4 print:static print:bg-transparent print:p-0">
+        <div className="fixed inset-0 z-[9999] bg-[#041F56]/80 backdrop-blur-xs flex items-center justify-center p-4 print:static print:bg-transparent print:p-0">
           <div className="bg-slate-100 border border-slate-300 rounded-3xl p-6 shadow-2xl w-full max-w-sm flex flex-col relative print:border-none print:shadow-none print:p-0 print:bg-white print:max-w-none print:w-auto">
             <div className="flex justify-between items-center mb-6 print:hidden">
               <div className="flex bg-slate-200 p-1 rounded-lg">
                 <button
+                  type="button"
                   onClick={() => setPaperSize('80mm')}
-                  className={`text-[10px] font-bold px-3 py-1.5 rounded-md transition-colors ${
-                    paperSize === '80mm' ? 'bg-[#041F56] text-white' : 'text-slate-500'
+                  className={`text-[10px] font-bold px-3 py-1.5 rounded-md transition-colors cursor-pointer ${
+                    paperSize === '80mm' ? 'bg-[#041F56] text-white' : 'text-slate-600'
                   }`}
                 >
                   80mm Roll
                 </button>
                 <button
+                  type="button"
                   onClick={() => setPaperSize('58mm')}
-                  className={`text-[10px] font-bold px-3 py-1.5 rounded-md transition-colors ${
-                    paperSize === '58mm' ? 'bg-[#041F56] text-white' : 'text-slate-500'
+                  className={`text-[10px] font-bold px-3 py-1.5 rounded-md transition-colors cursor-pointer ${
+                    paperSize === '58mm' ? 'bg-[#041F56] text-white' : 'text-slate-600'
                   }`}
                 >
                   58mm Roll
                 </button>
               </div>
               <button
+                type="button"
                 onClick={() => setReceipt(null)}
-                className="text-slate-400 hover:text-slate-700 bg-white rounded-full p-1.5 shadow-sm border border-slate-200"
+                className="text-slate-400 hover:text-slate-700 bg-white rounded-full p-1.5 shadow-xs border border-slate-200 cursor-pointer"
               >
                 <X className="h-5 w-5" />
               </button>
@@ -996,7 +1226,10 @@ export default function POSClient() {
 
               <div className="space-y-1.5 mb-3 border-b border-dashed border-black pb-3">
                 {receipt.items.map((item, index) => (
-                  <div key={index} className="flex justify-between items-start font-medium text-[10px]">
+                  <div
+                    key={index}
+                    className="flex justify-between items-start font-medium text-[10px]"
+                  >
                     <div className="pr-2">
                       <p>
                         {Math.abs(item.quantity)}x {item.name}
@@ -1028,9 +1261,10 @@ export default function POSClient() {
               </div>
 
               <div className="flex justify-between font-extrabold text-[12px] pb-2 border-b border-dashed border-black mb-2 uppercase">
-                <span>TOTAL PAID:</span>
+                <span>TOTAL:</span>
                 <span>
-                  {receipt.currency} {receipt.total.toLocaleString('en-US', { minimumFractionDigits: 2 })}
+                  {receipt.currency}{' '}
+                  {receipt.total.toLocaleString('en-US', { minimumFractionDigits: 2 })}
                 </span>
               </div>
 
@@ -1039,6 +1273,12 @@ export default function POSClient() {
                   <span>Tender Type:</span>
                   <span className="uppercase font-bold">{receipt.method}</span>
                 </div>
+                {receipt.paymentRef && (
+                  <div className="flex justify-between">
+                    <span>Reference:</span>
+                    <span className="font-bold">{receipt.paymentRef}</span>
+                  </div>
+                )}
                 {receipt.method === 'Cash' && !receipt.isRefund && (
                   <>
                     <div className="flex justify-between">
@@ -1054,7 +1294,9 @@ export default function POSClient() {
                       <span>Change Returned:</span>
                       <span>
                         {receipt.currency}{' '}
-                        {(receipt.change || 0).toLocaleString('en-US', { minimumFractionDigits: 2 })}
+                        {(receipt.change || 0).toLocaleString('en-US', {
+                          minimumFractionDigits: 2,
+                        })}
                       </span>
                     </div>
                   </>
@@ -1069,14 +1311,16 @@ export default function POSClient() {
 
             <div className="flex gap-3 mt-6 print:hidden">
               <button
+                type="button"
                 onClick={() => window.print()}
-                className="flex-1 py-3 bg-[#041F56] text-white font-bold rounded-xl flex items-center justify-center gap-2 transition-colors"
+                className="flex-1 py-3 bg-[#041F56] hover:bg-[#0554F4] text-white font-bold rounded-xl flex items-center justify-center gap-2 transition-colors cursor-pointer"
               >
                 <Printer className="h-4 w-4" /> Print ({paperSize})
               </button>
               <button
+                type="button"
                 onClick={() => setReceipt(null)}
-                className="flex-1 py-3 bg-slate-200 text-slate-700 font-bold rounded-xl transition-colors"
+                className="flex-1 py-3 bg-slate-200 hover:bg-slate-300 text-slate-700 font-bold rounded-xl transition-colors cursor-pointer"
               >
                 Done
               </button>

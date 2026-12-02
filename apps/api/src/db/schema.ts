@@ -1,4 +1,13 @@
-import { pgTable, uuid, varchar, timestamp, boolean, text, decimal, integer } from 'drizzle-orm/pg-core';
+import {
+  pgTable,
+  uuid,
+  varchar,
+  timestamp,
+  boolean,
+  text,
+  decimal,
+  integer,
+} from 'drizzle-orm/pg-core';
 import { customers } from './schema/customers';
 
 export const tenants = pgTable('tenants', {
@@ -92,7 +101,7 @@ export const products = pgTable('products', {
   updatedAt: timestamp('updated_at').defaultNow().notNull(),
 });
 
-// --- PHASE 4 TABLES (ORDERS) ---
+// --- PHASE 4 TABLES (ORDERS / SALES LEDGER) ---
 
 export const orders = pgTable('orders', {
   id: uuid('id').primaryKey().defaultRandom(),
@@ -101,12 +110,19 @@ export const orders = pgTable('orders', {
   customerId: uuid('customer_id').references(() => customers.id, { onDelete: 'set null' }),
   userId: uuid('user_id').references(() => users.id, { onDelete: 'set null' }), // Cashier
   orderNumber: varchar('order_number', { length: 50 }).notNull().unique(),
+  customerName: varchar('customer_name', { length: 255 }),
+  customerPin: varchar('customer_pin', { length: 40 }),
+  saleChannel: varchar('sale_channel', { length: 60 }).default('Retail Checkout').notNull(),
   status: varchar('status', { length: 50 }).default('completed').notNull(),
   subtotal: decimal('subtotal', { precision: 12, scale: 2 }).notNull(),
   tax: decimal('tax', { precision: 12, scale: 2 }).notNull(),
   total: decimal('total', { precision: 12, scale: 2 }).notNull(),
   paymentMethod: varchar('payment_method', { length: 50 }).default('cash').notNull(),
+  paymentRef: varchar('payment_ref', { length: 120 }),
+  notes: text('notes'),
+  etimsCuNo: varchar('etims_cu_no', { length: 120 }),
   createdAt: timestamp('created_at').defaultNow().notNull(),
+  updatedAt: timestamp('updated_at').defaultNow().notNull(),
 });
 
 export const orderItems = pgTable('order_items', {

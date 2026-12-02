@@ -10,6 +10,65 @@ type AuthRequest = Request & {
 };
 
 const rowsOf = (result: any): any[] => (Array.isArray(result) ? result : result?.rows || []);
+const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+let schemaReadyPromise: Promise<void> | null = null;
+let hasProductStockColumn: boolean | null = null;
+
+async function ensureSalesSchema(): Promise<void> {
+  if (!schemaReadyPromise) {
+    schemaReadyPromise = (async () => {
+      await db.execute(sql`
+        ALTER TABLE orders
+          ADD COLUMN IF NOT EXISTS customer_name VARCHAR(255),
+          ADD COLUMN IF NOT EXISTS customer_pin VARCHAR(40),
+          ADD COLUMN IF NOT EXISTS sale_channel VARCHAR(60) DEFAULT 'Retail Checkout',
+          ADD COLUMN IF NOT EXISTS payment_ref VARCHAR(120),
+          ADD COLUMN IF NOT EXISTS notes TEXT,
+          ADD COLUMN IF NOT EXISTS etims_cu_no VARCHAR(120),
+          ADD COLUMN IF NOT EXISTS updated_at TIMESTAMP DEFAULT NOW()
+      `);
+
+      const colCheck = await db.execute(sql`
+        SELECT 1
+        FROM information_schema.columns
+        WHERE table_name = 'products' AND column_name = 'stock'
+        LIMIT 1
+      `);
+      hasProductStockColumn = rowsOf(colCheck).length > 0;
+    })().catch((err) => {
+      schemaReadyPromise = null;
+      throw err;
+    });
+  }
+  return schemaReadyPromise;
+}
+
+async function adjustProductStock(
+  tx: any,
+  tenantId: string,
+  productId: string,
+  deltaSignedQuantity: number
+) {
+  // deltaSignedQuantity > 0 deducts stock (sale); < 0 restores stock (refund/void)
+  await tx
+    .update(products)
+    .set({
+      reorderLevel: sql`GREATEST(0, COALESCE(${products.reorderLevel}, 0) - ${deltaSignedQuantity})`,
+      minimumStock: sql`GREATEST(0, COALESCE(${products.minimumStock}, 0) - ${deltaSignedQuantity})`,
+      updatedAt: new Date(),
+    })
+    .where(and(eq(products.id, productId), eq(products.tenantId, tenantId)));
+
+  if (hasProductStockColumn) {
+    await tx.execute(sql`
+      UPDATE products
+      SET stock = GREATEST(0, COALESCE(stock, 0) - ${deltaSignedQuantity}),
+          updated_at = NOW()
+      WHERE id = ${productId} AND tenant_id = ${tenantId}
+    `);
+  }
+}
 
 const orderItemSchema = z.object({
   productId: z.string().uuid(),
@@ -17,62 +76,156 @@ const orderItemSchema = z.object({
 });
 
 const createOrderSchema = z.object({
-  orderNum: z.string().min(1).optional(),
+  orderNum: z.string().min(1).max(50).optional(),
   customerId: z.string().uuid().nullable().optional(),
-  customer: z.string().min(1).default('Walk-in Customer'),
+  customer: z.string().min(1).max(255).default('Walk-in Customer'),
   customerPin: z.string().max(40).nullable().optional(),
   saleChannel: z
-    .enum(['Retail Checkout', 'Wholesale Dispatch', 'Delivery', 'Click & Collect', 'Wholesale'])
+    .enum([
+      'Retail Checkout',
+      'Wholesale Dispatch',
+      'Delivery',
+      'Click & Collect',
+      'Wholesale',
+      'Over The Counter',
+    ])
     .optional()
     .default('Retail Checkout'),
   method: z.enum(['cash', 'mpesa', 'card', 'credit', 'bank']).default('cash'),
+  paymentRef: z.string().max(120).nullable().optional(),
+  notes: z.string().max(1000).nullable().optional(),
   isRefund: z.boolean().optional().default(false),
   items: z.array(orderItemSchema).min(1, 'At least one item is required'),
 });
 
+const updateStatusSchema = z.object({
+  status: z
+    .string()
+    .transform((s) => s.toLowerCase().trim())
+    .refine(
+      (s) =>
+        ['pending', 'packing', 'dispatched', 'completed', 'cancelled', 'refunded', 'voided'].includes(
+          s
+        ),
+      'Invalid order status'
+    ),
+  method: z.string().max(50).optional(),
+  paymentMethod: z.string().max(50).optional(),
+  paymentRef: z.string().max(120).optional(),
+  mpesaReceiptNumber: z.string().max(120).optional(),
+  reason: z.string().max(1000).optional(),
+  notes: z.string().max(1000).optional(),
+});
+
+const REVERSAL_STATUSES = new Set(['refunded', 'voided', 'cancelled']);
+
 export class OrdersController {
-  // GET /api/v1/orders
+  // GET /api/v1/orders (and /api/v1/sales)
   static async getOrders(req: AuthRequest, res: Response) {
     try {
       const tenantId = req.auth?.tenantId || req.user?.tenantId;
       if (!tenantId) {
-        return res.status(401).json({ success: false, message: 'Unauthorized: missing tenant context' });
+        return res
+          .status(401)
+          .json({ success: false, message: 'Unauthorized: missing tenant context' });
       }
 
-      const [ordersRes, itemsRes, branchesRes] = await Promise.all([
+      await ensureSalesSchema();
+
+      const statusParam = String(req.query.status || '').trim().toLowerCase();
+      const methodParam = String(req.query.method || '').trim().toLowerCase();
+      const branchParam = String(req.query.branchId || '').trim();
+      const fromParam = String(req.query.from || '').trim();
+      const toParam = String(req.query.to || '').trim();
+      const searchParam = String(req.query.search || '').trim();
+
+      const conditions = [sql`o.tenant_id = ${tenantId}`];
+
+      if (statusParam && statusParam !== 'all') {
+        conditions.push(sql`LOWER(COALESCE(o.status, 'completed')) = ${statusParam}`);
+      }
+      if (methodParam && methodParam !== 'all') {
+        conditions.push(sql`LOWER(COALESCE(o.payment_method, 'cash')) = ${methodParam}`);
+      }
+      if (branchParam && branchParam !== 'all' && UUID_REGEX.test(branchParam)) {
+        conditions.push(sql`o.branch_id = ${branchParam}`);
+      }
+      if (fromParam && /^\d{4}-\d{2}-\d{2}$/.test(fromParam)) {
+        conditions.push(sql`o.created_at >= ${fromParam}::date`);
+      }
+      if (toParam && /^\d{4}-\d{2}-\d{2}$/.test(toParam)) {
+        conditions.push(sql`o.created_at < (${toParam}::date + INTERVAL '1 day')`);
+      }
+      if (searchParam) {
+        const pattern = `%${searchParam}%`;
+        conditions.push(sql`(
+          o.order_number ILIKE ${pattern}
+          OR COALESCE(o.customer_name, c.name, '') ILIKE ${pattern}
+          OR COALESCE(o.payment_ref, '') ILIKE ${pattern}
+          OR COALESCE(o.payment_method, '') ILIKE ${pattern}
+          OR COALESCE(b.name, '') ILIKE ${pattern}
+        )`);
+      }
+
+      const whereClause = sql.join(conditions, sql` AND `);
+
+      const [ordersRes, branchesRes] = await Promise.all([
         db.execute(sql`
           SELECT o.id,
+                 o.tenant_id AS "tenantId",
                  o.order_number AS "orderNum",
+                 o.order_number AS "orderNumber",
                  o.branch_id AS "branchId",
                  COALESCE(b.name, 'Main Branch') AS "branchName",
+                 o.customer_id AS "customerId",
+                 COALESCE(NULLIF(TRIM(o.customer_name), ''), c.name, 'Walk-in Customer') AS customer,
+                 COALESCE(NULLIF(TRIM(o.customer_name), ''), c.name, 'Walk-in Customer') AS "customerName",
+                 o.customer_pin AS "customerPin",
                  COALESCE(
                    NULLIF(TRIM(COALESCE(u.first_name, '') || ' ' || COALESCE(u.last_name, '')), ''),
                    u.email,
                    'POS Cashier'
-                 ) AS "custodianName",
-                 COALESCE(NULLIF(TRIM(o.customer_name), ''), 'Walk-in Customer') AS customer,
-                 o.customer_pin AS "customerPin",
+                 ) AS "cashierName",
                  CASE
                    WHEN NULLIF(TRIM(o.sale_channel), '') IS NULL OR o.sale_channel = 'Over The Counter'
                      THEN 'Retail Checkout'
                    ELSE o.sale_channel
                  END AS "saleChannel",
-                 COALESCE(o.status, 'completed') AS status,
-                 COALESCE(o.payment_method, 'cash') AS method,
+                 UPPER(COALESCE(o.status, 'completed')) AS status,
+                 UPPER(COALESCE(o.payment_method, 'cash')) AS method,
+                 UPPER(COALESCE(o.payment_method, 'cash')) AS "paymentMethod",
+                 COALESCE(o.payment_ref, '') AS "paymentRef",
+                 COALESCE(o.notes, '') AS notes,
                  COALESCE(o.subtotal, 0)::float AS subtotal,
                  COALESCE(o.tax, 0)::float AS tax,
                  COALESCE(o.total, 0)::float AS total,
                  o.etims_cu_no AS "etimsCuNo",
-                 o.created_at AS "createdAt"
+                 o.created_at AS "createdAt",
+                 COALESCE(o.updated_at, o.created_at) AS "updatedAt"
           FROM orders o
           LEFT JOIN branches b ON b.id = o.branch_id AND b.tenant_id = o.tenant_id
+          LEFT JOIN customers c ON c.id = o.customer_id AND c.tenant_id = o.tenant_id
           LEFT JOIN users u ON u.id = o.user_id AND u.tenant_id = o.tenant_id
-          WHERE o.tenant_id = ${tenantId}
+          WHERE ${whereClause}
           ORDER BY o.created_at DESC
           LIMIT 250
         `),
         db.execute(sql`
-          SELECT oi.order_id AS "orderId",
+          SELECT id, name
+          FROM branches
+          WHERE tenant_id = ${tenantId}
+          ORDER BY name ASC
+        `),
+      ]);
+
+      const orderRows = rowsOf(ordersRes);
+      const orderIds = orderRows.map((o: any) => o.id).filter(Boolean);
+
+      const itemsByOrder = new Map<string, any[]>();
+      if (orderIds.length > 0) {
+        const itemsRes = await db.execute(sql`
+          SELECT oi.id,
+                 oi.order_id AS "orderId",
                  oi.product_id AS "productId",
                  COALESCE(p.name, 'SKU Item') AS "productName",
                  COALESCE(p.sku, '') AS sku,
@@ -83,23 +236,17 @@ export class OrdersController {
           INNER JOIN orders o ON o.id = oi.order_id
           LEFT JOIN products p ON p.id = oi.product_id AND p.tenant_id = o.tenant_id
           WHERE o.tenant_id = ${tenantId}
-        `),
-        db.execute(sql`
-          SELECT id, name
-          FROM branches
-          WHERE tenant_id = ${tenantId}
-          ORDER BY name ASC
-        `),
-      ]);
+            AND oi.order_id IN (${sql.join(orderIds.map((id: string) => sql`${id}`), sql`, `)})
+        `);
 
-      const itemsByOrder = new Map<string, any[]>();
-      for (const item of rowsOf(itemsRes)) {
-        const list = itemsByOrder.get(item.orderId) || [];
-        list.push(item);
-        itemsByOrder.set(item.orderId, list);
+        for (const item of rowsOf(itemsRes)) {
+          const list = itemsByOrder.get(item.orderId) || [];
+          list.push(item);
+          itemsByOrder.set(item.orderId, list);
+        }
       }
 
-      const enrichedOrders = rowsOf(ordersRes).map((o: any) => ({
+      const enrichedOrders = orderRows.map((o: any) => ({
         ...o,
         items: itemsByOrder.get(o.id) || [],
       }));
@@ -113,7 +260,95 @@ export class OrdersController {
       console.error('[ORDERS GET ERROR]', error);
       return res.status(500).json({
         success: false,
-        message: error?.cause?.message || error?.message || 'Failed to load orders from database',
+        message: error?.cause?.message || error?.message || 'Failed to load sales ledger',
+      });
+    }
+  }
+
+  // GET /api/v1/orders/:id
+  static async getOrderById(req: AuthRequest, res: Response) {
+    try {
+      const tenantId = req.auth?.tenantId || req.user?.tenantId;
+      if (!tenantId) {
+        return res.status(401).json({ success: false, message: 'Unauthorized' });
+      }
+
+      const orderId = String(req.params.id || '').trim();
+      if (!UUID_REGEX.test(orderId)) {
+        return res.status(400).json({ success: false, message: 'Invalid order ID format' });
+      }
+
+      await ensureSalesSchema();
+
+      const [orderRes, itemsRes] = await Promise.all([
+        db.execute(sql`
+          SELECT o.id,
+                 o.tenant_id AS "tenantId",
+                 o.order_number AS "orderNum",
+                 o.order_number AS "orderNumber",
+                 o.branch_id AS "branchId",
+                 COALESCE(b.name, 'Main Branch') AS "branchName",
+                 o.customer_id AS "customerId",
+                 COALESCE(NULLIF(TRIM(o.customer_name), ''), c.name, 'Walk-in Customer') AS customer,
+                 COALESCE(NULLIF(TRIM(o.customer_name), ''), c.name, 'Walk-in Customer') AS "customerName",
+                 o.customer_pin AS "customerPin",
+                 COALESCE(
+                   NULLIF(TRIM(COALESCE(u.first_name, '') || ' ' || COALESCE(u.last_name, '')), ''),
+                   u.email,
+                   'POS Cashier'
+                 ) AS "cashierName",
+                 COALESCE(NULLIF(TRIM(o.sale_channel), ''), 'Retail Checkout') AS "saleChannel",
+                 UPPER(COALESCE(o.status, 'completed')) AS status,
+                 UPPER(COALESCE(o.payment_method, 'cash')) AS method,
+                 UPPER(COALESCE(o.payment_method, 'cash')) AS "paymentMethod",
+                 COALESCE(o.payment_ref, '') AS "paymentRef",
+                 COALESCE(o.notes, '') AS notes,
+                 COALESCE(o.subtotal, 0)::float AS subtotal,
+                 COALESCE(o.tax, 0)::float AS tax,
+                 COALESCE(o.total, 0)::float AS total,
+                 o.etims_cu_no AS "etimsCuNo",
+                 o.created_at AS "createdAt",
+                 COALESCE(o.updated_at, o.created_at) AS "updatedAt"
+          FROM orders o
+          LEFT JOIN branches b ON b.id = o.branch_id AND b.tenant_id = o.tenant_id
+          LEFT JOIN customers c ON c.id = o.customer_id AND c.tenant_id = o.tenant_id
+          LEFT JOIN users u ON u.id = o.user_id AND u.tenant_id = o.tenant_id
+          WHERE o.id = ${orderId} AND o.tenant_id = ${tenantId}
+          LIMIT 1
+        `),
+        db.execute(sql`
+          SELECT oi.id,
+                 oi.order_id AS "orderId",
+                 oi.product_id AS "productId",
+                 COALESCE(p.name, 'SKU Item') AS "productName",
+                 COALESCE(p.sku, '') AS sku,
+                 oi.quantity::int AS quantity,
+                 COALESCE(oi.unit_price, 0)::float AS "unitPrice",
+                 COALESCE(oi.subtotal, 0)::float AS subtotal
+          FROM order_items oi
+          INNER JOIN orders o ON o.id = oi.order_id
+          LEFT JOIN products p ON p.id = oi.product_id AND p.tenant_id = o.tenant_id
+          WHERE oi.order_id = ${orderId} AND o.tenant_id = ${tenantId}
+        `),
+      ]);
+
+      const order = rowsOf(orderRes)[0];
+      if (!order) {
+        return res.status(404).json({ success: false, message: 'Order not found in tenant workspace' });
+      }
+
+      return res.status(200).json({
+        success: true,
+        data: {
+          ...order,
+          items: rowsOf(itemsRes),
+        },
+      });
+    } catch (error: any) {
+      console.error('[ORDER DETAIL ERROR]', error);
+      return res.status(500).json({
+        success: false,
+        message: error?.cause?.message || error?.message || 'Failed to load order details',
       });
     }
   }
@@ -125,8 +360,12 @@ export class OrdersController {
       const userId = req.auth?.userId || req.user?.userId || null;
 
       if (!tenantId) {
-        return res.status(401).json({ success: false, message: 'Unauthorized: missing tenant context' });
+        return res
+          .status(401)
+          .json({ success: false, message: 'Unauthorized: missing tenant context' });
       }
+
+      await ensureSalesSchema();
 
       const parsed = createOrderSchema.safeParse(req.body);
       if (!parsed.success) {
@@ -137,8 +376,25 @@ export class OrdersController {
         });
       }
 
-      const { orderNum, customerId, customer, customerPin, saleChannel, method, isRefund, items } = parsed.data;
-      const normalizedChannel = saleChannel === 'Wholesale' ? 'Wholesale Dispatch' : saleChannel;
+      const {
+        orderNum,
+        customerId,
+        customer,
+        customerPin,
+        saleChannel,
+        method,
+        paymentRef,
+        notes,
+        isRefund,
+        items,
+      } = parsed.data;
+
+      const normalizedChannel =
+        saleChannel === 'Over The Counter'
+          ? 'Retail Checkout'
+          : saleChannel === 'Wholesale'
+          ? 'Wholesale Dispatch'
+          : saleChannel;
 
       let branchId = req.auth?.branchId || req.user?.branchId || null;
       if (!branchId) {
@@ -150,7 +406,9 @@ export class OrdersController {
         branchId = firstBranch?.id || null;
       }
       if (!branchId) {
-        return res.status(400).json({ success: false, message: 'No active branch configured for this tenant.' });
+        return res
+          .status(400)
+          .json({ success: false, message: 'No active branch configured for this tenant.' });
       }
 
       const productIds = Array.from(new Set(items.map((i) => i.productId)));
@@ -176,6 +434,7 @@ export class OrdersController {
         return {
           productId: prod.id,
           productName: prod.name,
+          sku: prod.sku || '',
           quantity: signedQty,
           unitPrice,
           subtotal: lineSubtotal,
@@ -185,7 +444,14 @@ export class OrdersController {
       const taxRate = 0.16;
       const taxableBase = computedTotal / (1 + taxRate);
       const vatAmount = computedTotal - taxableBase;
-      const finalReceiptNum = orderNum || `SOKO-${Math.floor(Math.random() * 900000) + 100000}`;
+      const finalReceiptNum =
+        orderNum || `SOKO-${Date.now().toString().slice(-6)}-${Math.floor(100 + Math.random() * 900)}`;
+
+      const initialStatus = isRefund
+        ? 'refunded'
+        : method === 'credit'
+        ? 'pending'
+        : 'completed';
 
       const createdOrder = await db.transaction(async (tx) => {
         const [insertedOrder] = await tx
@@ -196,7 +462,7 @@ export class OrdersController {
             customerId: customerId || null,
             userId,
             orderNumber: finalReceiptNum,
-            status: isRefund ? 'refunded' : 'completed',
+            status: initialStatus,
             subtotal: taxableBase.toFixed(2),
             tax: vatAmount.toFixed(2),
             total: computedTotal.toFixed(2),
@@ -208,7 +474,10 @@ export class OrdersController {
           UPDATE orders
           SET sale_channel = ${normalizedChannel},
               customer_name = ${customer.trim()},
-              customer_pin = ${customerPin ? customerPin.trim().toUpperCase() : null}
+              customer_pin = ${customerPin ? customerPin.trim().toUpperCase() : null},
+              payment_ref = ${paymentRef ? paymentRef.trim() : null},
+              notes = ${notes ? notes.trim() : null},
+              updated_at = NOW()
           WHERE id = ${insertedOrder.id} AND tenant_id = ${tenantId}
         `);
 
@@ -221,14 +490,7 @@ export class OrdersController {
             subtotal: item.subtotal.toFixed(2),
           });
 
-          await tx
-            .update(products)
-            .set({
-              reorderLevel: sql`GREATEST(0, COALESCE(${products.reorderLevel}, 0) - ${item.quantity})`,
-              minimumStock: sql`GREATEST(0, COALESCE(${products.minimumStock}, 0) - ${item.quantity})`,
-              updatedAt: new Date(),
-            })
-            .where(and(eq(products.id, item.productId), eq(products.tenantId, tenantId)));
+          await adjustProductStock(tx, tenantId, item.productId, item.quantity);
         }
 
         return insertedOrder;
@@ -238,11 +500,16 @@ export class OrdersController {
         success: true,
         data: {
           ...createdOrder,
+          orderNum: createdOrder.orderNumber,
           customerName: customer.trim(),
           saleChannel: normalizedChannel,
+          status: initialStatus.toUpperCase(),
+          method: method.toUpperCase(),
+          paymentRef: paymentRef ? paymentRef.trim() : '',
           total: Number(createdOrder.total),
           tax: Number(createdOrder.tax),
           subtotal: Number(createdOrder.subtotal),
+          items: pricedItems,
         },
       });
     } catch (error: any) {
@@ -254,33 +521,106 @@ export class OrdersController {
     }
   }
 
-  // PATCH /api/v1/orders/:id/status
+  // PATCH /api/v1/orders/:id/status  AND  PATCH /api/v1/orders/:id
   static async updateStatus(req: AuthRequest, res: Response) {
     try {
       const tenantId = req.auth?.tenantId || req.user?.tenantId;
-      if (!tenantId) return res.status(401).json({ success: false, message: 'Unauthorized' });
-
-      const orderId = String(req.params.id);
-      const nextStatus = String(req.body?.status || '').toLowerCase().trim();
-      const allowed = ['pending', 'packing', 'dispatched', 'completed', 'cancelled', 'refunded'];
-
-      if (!allowed.includes(nextStatus)) {
-        return res.status(400).json({ success: false, message: 'Invalid fulfillment status.' });
+      if (!tenantId) {
+        return res.status(401).json({ success: false, message: 'Unauthorized' });
       }
 
-      const updRes = await db.execute(sql`
-        UPDATE orders
-        SET status = ${nextStatus}
-        WHERE id = ${orderId} AND tenant_id = ${tenantId}
-        RETURNING id, order_number AS "orderNum", status
-      `);
-
-      const updated = rowsOf(updRes)[0];
-      if (!updated) {
-        return res.status(404).json({ success: false, message: 'Order not found.' });
+      const orderId = String(req.params.id || '').trim();
+      if (!UUID_REGEX.test(orderId)) {
+        return res.status(400).json({ success: false, message: 'Invalid order ID format' });
       }
 
-      return res.status(200).json({ success: true, data: updated });
+      await ensureSalesSchema();
+
+      const parsed = updateStatusSchema.safeParse(req.body);
+      if (!parsed.success) {
+        return res.status(400).json({
+          success: false,
+          message: 'Invalid status update payload.',
+          errors: parsed.error.format(),
+        });
+      }
+
+      const nextStatus = parsed.data.status;
+      const nextMethod = (parsed.data.method || parsed.data.paymentMethod || '')
+        .toLowerCase()
+        .trim();
+      const nextRef = (parsed.data.paymentRef || parsed.data.mpesaReceiptNumber || '').trim();
+      const noteText = (parsed.data.reason || parsed.data.notes || '').trim();
+
+      const updatedOrder = await db.transaction(async (tx) => {
+        const existingRes = await tx.execute(sql`
+          SELECT id, status, payment_method AS "paymentMethod", payment_ref AS "paymentRef", notes
+          FROM orders
+          WHERE id = ${orderId} AND tenant_id = ${tenantId}
+          LIMIT 1
+        `);
+
+        const existing = rowsOf(existingRes)[0];
+        if (!existing) {
+          return null;
+        }
+
+        const prevStatus = String(existing.status || 'completed').toLowerCase();
+        const wasReversed = REVERSAL_STATUSES.has(prevStatus);
+        const willBeReversed = REVERSAL_STATUSES.has(nextStatus);
+
+        const resolvedMethod = nextMethod || existing.paymentMethod || 'cash';
+        const resolvedRef = nextRef || existing.paymentRef || null;
+        const resolvedNotes = noteText
+          ? [existing.notes, `[${nextStatus.toUpperCase()}] ${noteText}`]
+              .filter(Boolean)
+              .join(' | ')
+          : existing.notes || null;
+
+        const updRes = await tx.execute(sql`
+          UPDATE orders
+          SET status = ${nextStatus},
+              payment_method = ${resolvedMethod},
+              payment_ref = ${resolvedRef},
+              notes = ${resolvedNotes},
+              updated_at = NOW()
+          WHERE id = ${orderId} AND tenant_id = ${tenantId}
+          RETURNING id,
+                    tenant_id AS "tenantId",
+                    order_number AS "orderNum",
+                    order_number AS "orderNumber",
+                    UPPER(status) AS status,
+                    UPPER(payment_method) AS method,
+                    UPPER(payment_method) AS "paymentMethod",
+                    COALESCE(payment_ref, '') AS "paymentRef",
+                    COALESCE(notes, '') AS notes,
+                    COALESCE(total, 0)::float AS total,
+                    created_at AS "createdAt",
+                    updated_at AS "updatedAt"
+        `);
+
+        // Automatically restore inventory once when moving an active order to refunded/voided/cancelled
+        if (!wasReversed && willBeReversed) {
+          const lineItems = await tx
+            .select()
+            .from(orderItems)
+            .where(eq(orderItems.orderId, orderId));
+
+          for (const item of lineItems) {
+            if (item.quantity > 0) {
+              await adjustProductStock(tx, tenantId, item.productId, -Math.abs(item.quantity));
+            }
+          }
+        }
+
+        return rowsOf(updRes)[0];
+      });
+
+      if (!updatedOrder) {
+        return res.status(404).json({ success: false, message: 'Order not found in tenant workspace.' });
+      }
+
+      return res.status(200).json({ success: true, data: updatedOrder });
     } catch (error: any) {
       console.error('[ORDERS STATUS ERROR]', error);
       return res.status(400).json({
