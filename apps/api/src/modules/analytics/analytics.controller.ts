@@ -9,6 +9,20 @@ type AuthRequest = Request & {
 
 const rowsOf = (result: any): any[] => (Array.isArray(result) ? result : result?.rows || []);
 
+let productUnitReady: Promise<void> | null = null;
+async function ensureProductUnitColumn(): Promise<void> {
+  if (!productUnitReady) {
+    productUnitReady = db
+      .execute(sql`ALTER TABLE products ADD COLUMN IF NOT EXISTS unit VARCHAR(50) DEFAULT 'pcs'`)
+      .then(() => undefined)
+      .catch((err) => {
+        productUnitReady = null;
+        throw err;
+      });
+  }
+  return productUnitReady;
+}
+
 export const REPORT_CATALOG = [
   {
     key: 'SALES_ORDERS_REVENUE',
@@ -671,8 +685,10 @@ export class AnalyticsController {
       const tenantId = req.auth?.tenantId || req.user?.tenantId;
       if (!tenantId) return res.status(401).json({ success: false, message: 'Unauthorized' });
 
+      await ensureProductUnitColumn();
+
       const categoryFilter = String(req.query.category || 'ALL');
-      const [branchesRes, categoriesRes, productsRes] = await Promise.all([
+      const [branchesRes, categoriesRes, productsRes, wastageRes, batchesRes] = await Promise.all([
         db.execute(sql`SELECT id, name FROM branches WHERE tenant_id = ${tenantId} ORDER BY name ASC`),
         db.execute(sql`SELECT id, name FROM categories WHERE tenant_id = ${tenantId} ORDER BY name ASC`),
         db.execute(sql`
@@ -689,6 +705,32 @@ export class AnalyticsController {
           WHERE p.tenant_id = ${tenantId}
           ORDER BY (COALESCE(p.reorder_level, 0) * COALESCE(p.cost_price, 0)) DESC, p.name ASC
         `),
+        db
+          .execute(sql`
+            SELECT COALESCE(SUM(value_lost), 0)::float AS "wasteLoss",
+                   COUNT(*)::int AS "wasteCount"
+            FROM stock_wastage
+            WHERE tenant_id = ${tenantId}
+          `)
+          .catch(() => ({ rows: [{ wasteLoss: 0, wasteCount: 0 }] })),
+        db
+          .execute(sql`
+            SELECT b.id,
+                   b.batch_number AS "batchNumber",
+                   b.expiry_date AS "expiryDate",
+                   b.current_quantity::int AS "currentQuantity",
+                   p.name AS "productName",
+                   COALESCE(p.sku, 'N/A') AS sku
+            FROM product_batches b
+            INNER JOIN products p ON p.id = b.product_id AND p.tenant_id = b.tenant_id
+            WHERE b.tenant_id = ${tenantId}
+              AND COALESCE(b.is_quarantined, FALSE) = FALSE
+              AND b.current_quantity > 0
+              AND b.expiry_date <= (NOW() + INTERVAL '30 days')
+            ORDER BY b.expiry_date ASC
+            LIMIT 25
+          `)
+          .catch(() => ({ rows: [] })),
       ]);
 
       let allItems = rowsOf(productsRes).map((p: any) => {
@@ -713,6 +755,8 @@ export class AnalyticsController {
         catMap.set(item.category, curr);
       }
 
+      const wasteRow = rowsOf(wastageRes)[0] || { wasteLoss: 0, wasteCount: 0 };
+
       return res.status(200).json({
         success: true,
         data: {
@@ -724,15 +768,16 @@ export class AnalyticsController {
             depletedCount: allItems.filter((i) => i.status === 'DEPLETED').length,
             reorderCount: allItems.filter((i) => i.status === 'REORDER').length,
             adequateCount: allItems.filter((i) => i.status === 'ADEQUATE').length,
-            wasteLoss: 0,
-            wasteCount: 0,
+            wasteLoss: Number(wasteRow.wasteLoss || 0),
+            wasteCount: Number(wasteRow.wasteCount || 0),
           },
-          expiringBatches: [],
+          expiringBatches: rowsOf(batchesRes),
           capitalizationByCategory: Array.from(catMap.values()).sort((a, b) => b.totalValue - a.totalValue),
           items: allItems,
         },
       });
     } catch (error: any) {
+      console.error('[INVENTORY ANALYTICS ERROR]', error);
       return res.status(500).json({ success: false, message: error?.cause?.message || error?.message });
     }
   }
