@@ -11,6 +11,7 @@ import {
   Mail,
   ArrowRight,
   Store,
+  Sparkles,
 } from 'lucide-react';
 import Navbar from './components/Navbar';
 import Footer from './components/Footer';
@@ -21,7 +22,13 @@ export default function LandingPage() {
       <Navbar />
 
       {/* Edge-to-Edge Hero Section */}
-      <main className="w-full flex-1 flex flex-col items-center justify-center text-center px-4 sm:px-6 lg:px-10 xl:px-14 2xl:px-20 py-16 sm:py-24 lg:py-28 2xl:py-36 relative overflow-hidden bg-gradient-to-b from-[#EFF6FF] via-[#F4F7FB] to-white">
+      <main className="w-full flex-1 flex flex-col items-center justify-center text-center px-4 sm:px-6 lg:px-10 xl:px-14 2xl:px-20 pt-12 sm:pt-16 lg:pt-20 pb-16 sm:pb-24 relative overflow-hidden bg-gradient-to-b from-[#EFF6FF] via-[#F4F7FB] to-white">
+        {/* Subtle Background Glow */}
+        <div
+          aria-hidden="true"
+          className="pointer-events-none absolute top-24 left-1/2 -translate-x-1/2 w-[720px] h-[360px] rounded-full bg-gradient-to-r from-[#0554F4]/15 via-[#0EA5E9]/15 to-[#0554F4]/10 blur-3xl"
+        />
+
         <div className="relative z-10 w-full max-w-6xl mx-auto space-y-6 sm:space-y-8">
           <div className="inline-flex items-center gap-2 px-4 py-2 rounded-full bg-blue-100/80 text-[#041F56] text-xs sm:text-sm font-bold tracking-wide shadow-xs border border-blue-200">
             <ShieldCheck className="w-4 h-4 text-[#0554F4] shrink-0" />
@@ -52,6 +59,28 @@ export default function LandingPage() {
             >
               Explore Platform Modules
             </Link>
+          </div>
+
+          {/* Hero POS Terminal Showcase */}
+          <div className="pt-6 sm:pt-10 w-full max-w-5xl mx-auto">
+            <div className="relative rounded-2xl sm:rounded-3xl p-2 sm:p-3 bg-white/80 backdrop-blur-sm border border-blue-200/80 shadow-2xl shadow-blue-950/15">
+              <div className="overflow-hidden rounded-xl sm:rounded-2xl bg-[#041F56]">
+                <img
+                  src="/sokopoint-pos-hero.jpg"
+                  alt="SokoPoint POS terminal displaying Executive Overview dashboard with barcode scanner and M-Pesa payment terminal"
+                  className="w-full h-auto object-cover block"
+                />
+              </div>
+            </div>
+
+            <div className="mt-4 sm:mt-5 inline-flex items-center justify-center gap-2 px-4 py-2 rounded-full bg-white border border-blue-100 shadow-xs">
+              <Sparkles className="w-4 h-4 text-[#0554F4] shrink-0" />
+              <p className="text-xs sm:text-sm font-semibold tracking-wide text-[#041F56]">
+                Sell Smarter with{' '}
+                <span className="font-extrabold text-[#0554F4]">SokoPoint-POS</span> by{' '}
+                <span className="font-bold text-[#041F56]">Mavora Technologies</span>
+              </p>
+            </div>
           </div>
         </div>
       </main>
