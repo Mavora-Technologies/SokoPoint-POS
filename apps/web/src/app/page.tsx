@@ -170,13 +170,13 @@ export default function LandingPage() {
                   <div className="absolute inset-0 bg-gradient-to-t from-[#041F56]/75 via-transparent to-transparent" />
 
                   <Link
-                    href="/dashboard/pos"
+                    href="/login"
                     className="absolute inset-0 flex items-center justify-center"
-                    aria-label="Open SokoPoint POS Terminal"
+                    aria-label="Sign in to access SokoPoint POS Terminal"
                   >
                     <span className="inline-flex items-center gap-2.5 px-4 py-2.5 rounded-full bg-[#041F56]/85 hover:bg-[#0554F4] text-white text-xs sm:text-sm font-bold border border-white/20 shadow-lg backdrop-blur-xs transition-all">
                       <Play className="w-4 h-4 fill-current" />
-                      <span>Launch POS Terminal</span>
+                      <span>Sign In to POS Terminal</span>
                     </span>
                   </Link>
 
