@@ -20,6 +20,8 @@ import {
   UserCog,
   Percent,
   Plug,
+  Activity,
+  Box,
   Search,
   Bell,
   Plus,
